@@ -15,7 +15,6 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import ing.boykiss.aiusagewidgets.R
 import ing.boykiss.aiusagewidgets.domain.*
@@ -192,48 +191,35 @@ private fun AccountIdentity(
         creditLabel.takeIf { hasCredits },
     ).joinToString(" · ")
     Box(Modifier.fillMaxWidth()) {
-        Column(
+        Row(
             Modifier.fillMaxWidth(),
-            verticalArrangement = Arrangement.spacedBy(2.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalAlignment = Alignment.Top,
         ) {
-            Row(
-                Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                verticalAlignment = Alignment.Top,
+            FlowRow(
+                modifier = Modifier.weight(1f),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
-                FlowRow(
-                    modifier = Modifier.weight(1f),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(2.dp),
-                ) {
-                    Text(
-                        account.displayName,
-                        style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold,
-                    )
-                    if (metadata.isNotEmpty()) {
-                        Text(metadata, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                }
-                IconButton(onClick = { onMenuChange(true) }, modifier = Modifier.size(24.dp)) {
-                    Icon(
-                        painterResource(R.drawable.ic_more_vert),
-                        contentDescription = "Manage ${account.displayName}",
-                        modifier = Modifier.size(20.dp),
-                    )
+                Text(
+                    account.displayName,
+                    style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold,
+                )
+                if (metadata.isNotEmpty()) {
+                    Text(metadata, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
-            account.identityLabel?.let {
-                Text(
-                    it, style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis,
+            IconButton(onClick = { onMenuChange(true) }, modifier = Modifier.size(24.dp)) {
+                Icon(
+                    painterResource(R.drawable.ic_more_vert),
+                    contentDescription = "Manage ${account.displayName}",
+                    modifier = Modifier.size(20.dp),
                 )
             }
         }
         DropdownMenu(expanded = menu, onDismissRequest = { onMenuChange(false) }) {
-            if (account.identityLabel != null || updated != null || snapshot?.errorMessage != null) {
+            if (updated != null || snapshot?.errorMessage != null) {
                 Column(Modifier.widthIn(max = 280.dp).padding(horizontal = 12.dp, vertical = 8.dp)) {
-                    account.identityLabel?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
                     updated?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
                     snapshot?.errorMessage?.let {
                         Text(
