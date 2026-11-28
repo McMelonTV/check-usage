@@ -19,29 +19,19 @@ import ing.boykiss.aiusagewidgets.ui.theme.UsageWidgetsTheme
 @Preview(name = "Inline large text", widthDp = 412, heightDp = 915, fontScale = 1.5f, uiMode = Configuration.UI_MODE_NIGHT_YES)
 @Preview(name = "Inline light", widthDp = 412, heightDp = 915)
 @Composable
-private fun InlineUsagePreview() = UsagePreview(DashboardLayout.INLINE)
-
-@Preview(name = "Tiles phone", widthDp = 412, heightDp = 915, uiMode = Configuration.UI_MODE_NIGHT_YES)
-@Preview(name = "Tiles small phone", widthDp = 320, heightDp = 720, uiMode = Configuration.UI_MODE_NIGHT_YES)
-@Preview(name = "Tiles large text", widthDp = 412, heightDp = 915, fontScale = 1.5f, uiMode = Configuration.UI_MODE_NIGHT_YES)
-@Composable
-private fun TilesUsagePreview() = UsagePreview(DashboardLayout.TILES)
+private fun InlineUsagePreview() = UsagePreview()
 
 @Preview(name = "Inline monthly and balance", widthDp = 412, heightDp = 915, uiMode = Configuration.UI_MODE_NIGHT_YES)
 @Composable
-private fun MonthlyInlinePreview() = UsagePreview(DashboardLayout.INLINE, startAt = 3)
-
-@Preview(name = "Tiles monthly and balance", widthDp = 412, heightDp = 915, uiMode = Configuration.UI_MODE_NIGHT_YES)
-@Composable
-private fun MonthlyTilesPreview() = UsagePreview(DashboardLayout.TILES, startAt = 3)
+private fun MonthlyInlinePreview() = UsagePreview(startAt = 3)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun UsagePreview(layout: DashboardLayout, startAt: Int = 0) {
+private fun UsagePreview(startAt: Int = 0) {
     UsageWidgetsTheme {
         Scaffold(topBar = { TopAppBar(title = { Text("Usage") }) }) { padding ->
             Surface(Modifier.padding(padding), color = MaterialTheme.colorScheme.background) {
-                val state = previewState(layout)
+                val state = previewState()
                 UsageAccounts(state.copy(accounts = state.accounts.drop(startAt)), PreviewNow, onEvent = {})
             }
         }
@@ -50,7 +40,7 @@ private fun UsagePreview(layout: DashboardLayout, startAt: Int = 0) {
 
 private const val PreviewNow = 1_800_000_000_000L
 
-private fun previewState(layout: DashboardLayout): DashboardState {
+private fun previewState(): DashboardState {
     fun window(kind: UsageMetricKind, used: Double?, hours: Int? = null, scope: String = "") = UsageWindow(
         kind, kind.name, used, used.remainingPercent(), hours?.let { PreviewNow / 1000 + it * 3600 }, null, scope,
     )
@@ -97,5 +87,5 @@ private fun previewState(layout: DashboardLayout): DashboardState {
     val providers = listOf("Antigravity", "Claude", "Codex", "Cursor", "DeepSeek", "Fireworks Nexus").map { name ->
         ProviderDescriptor(ProviderId(name.substringBefore(' ').lowercase()), name, true, emptySet())
     }
-    return DashboardState(accounts = accounts, snapshots = snapshots, providers = providers, layout = layout, loading = false)
+    return DashboardState(accounts = accounts, snapshots = snapshots, providers = providers, loading = false)
 }

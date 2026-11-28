@@ -11,8 +11,6 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.semantics.selected
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
@@ -35,7 +33,6 @@ fun DashboardScreen(state: DashboardState, onEvent: (DashboardEvent) -> Unit) {
     Scaffold(
         topBar = {
             TopAppBar(title = { Text("Usage") }, actions = {
-                DashboardLayoutMenu(state.layout) { onEvent(DashboardEvent.SetLayout(it)) }
                 TextButton(onClick = { onEvent(DashboardEvent.ConfigureServer) }) { Text("Server") }
                 IconButton(onClick = { onEvent(DashboardEvent.Refresh) }, enabled = !state.refreshing && state.serverConfigured) {
                     Icon(painterResource(R.drawable.ic_widget_refresh), contentDescription = "Refresh usage")
@@ -67,27 +64,6 @@ fun DashboardScreen(state: DashboardState, onEvent: (DashboardEvent) -> Unit) {
     state.notice?.let { notice ->
         AlertDialog(onDismissRequest = { onEvent(DashboardEvent.DismissNotice) }, title = { Text("AI Usage Widgets") },
             text = { Text(notice) }, confirmButton = { TextButton(onClick = { onEvent(DashboardEvent.DismissNotice) }) { Text("OK") } })
-    }
-}
-
-@Composable
-private fun DashboardLayoutMenu(layout: DashboardLayout, onSelect: (DashboardLayout) -> Unit) {
-    var expanded by remember { mutableStateOf(false) }
-    Box {
-        TextButton(onClick = { expanded = true }) { Text("Layout") }
-        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
-            DashboardLayout.entries.forEach { option ->
-                DropdownMenuItem(
-                    text = { Text(option.label) },
-                    leadingIcon = { RadioButton(selected = layout == option, onClick = null) },
-                    modifier = Modifier.semantics { selected = layout == option },
-                    onClick = {
-                        expanded = false
-                        onSelect(option)
-                    },
-                )
-            }
-        }
     }
 }
 
