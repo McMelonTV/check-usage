@@ -199,3 +199,34 @@ func TestLocalServerAutoConnectsClientConfig(t *testing.T) {
 		t.Fatalf("expected exactly one local write device, got %#v err=%v", devices, err)
 	}
 }
+
+func TestPairingOutputShowsBothLinkForms(t *testing.T) {
+	var stdout, stderr strings.Builder
+	writePairingOutput(&stdout, &stderr, "https://cu.tail23234d.ts.net", "abc123XYZ", true, false)
+	out := stdout.String()
+	for _, want := range []string{
+		"QR code encodes the web link",
+		"Web / Panes link",
+		"  https://cu.tail23234d.ts.net/pair#code=abc123XYZ\n",
+		"App link (Android, `cu connect`):",
+		"  check-usage://pair?url=https%3A%2F%2Fcu.tail23234d.ts.net&code=abc123XYZ\n",
+		"Server URL:   https://cu.tail23234d.ts.net\n",
+		"Pairing code: abc123XYZ\n",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("pairing output missing %q:\n%s", want, out)
+		}
+	}
+	if strings.Index(out, "Web / Panes link") > strings.Index(out, "App link") {
+		t.Errorf("web link should be listed before the app link:\n%s", out)
+	}
+	if !strings.Contains(stderr.String(), "Expires in 10 minutes") {
+		t.Errorf("expiry note missing from stderr: %q", stderr.String())
+	}
+
+	stdout.Reset()
+	writePairingOutput(&stdout, &stderr, "https://cu.tail23234d.ts.net", "abc123XYZ", false, false)
+	if strings.Contains(stdout.String(), "QR code") || !strings.Contains(stdout.String(), "check-usage://pair?") {
+		t.Errorf("--no-qr output should omit the QR note but keep both links:\n%s", stdout.String())
+	}
+}

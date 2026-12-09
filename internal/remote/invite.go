@@ -19,14 +19,9 @@ func FormatInvite(serverURL, code string) (string, error) {
 	if code == "" {
 		return "", errors.New("pairing code cannot be empty")
 	}
-	query := url.Values{}
-	query.Set("url", origin)
-	query.Set("code", code)
-	return (&url.URL{
-		Scheme:   InviteScheme,
-		Host:     "pair",
-		RawQuery: query.Encode(),
-	}).String(), nil
+	// Keep url before code so the link reads check-usage://pair?url=...&code=...
+	// (url.Values.Encode would sort the keys).
+	return InviteScheme + "://pair?url=" + url.QueryEscape(origin) + "&code=" + url.QueryEscape(code), nil
 }
 
 // FormatWebInvite builds a camera-scannable https://<server>/pair#code=...
@@ -47,7 +42,10 @@ func FormatWebInvite(serverURL, code string) (string, error) {
 }
 
 // ParseInvite extracts the server origin and one-time pairing code from either
-// a check-usage://pair?... URI or a https://<server>/pair#code=... web invite.
+// a check-usage://pair?url=...&code=... URI or a https://<server>[/prefix]/pair#code=...
+// web invite, where the server URL is everything before /pair. Servers must be
+// reachable at an origin, so a link with a path prefix is reported as an
+// invalid invite rather than silently dropping the prefix.
 // When input is not a pairing link (e.g. a plain server origin), ok is false.
 func ParseInvite(input string) (serverURL, code string, ok bool, err error) {
 	trimmed := strings.TrimSpace(input)
@@ -78,9 +76,11 @@ func ParseInvite(input string) (serverURL, code string, ok bool, err error) {
 		if err != nil {
 			return "", "", false, nil
 		}
-		if parsed.Path != "/pair" && parsed.Path != "/pair/" {
+		path := strings.TrimSuffix(parsed.Path, "/")
+		if !strings.HasSuffix(path, "/pair") {
 			return "", "", false, nil
 		}
+		prefix := strings.TrimSuffix(path, "/pair")
 		if parsed.User != nil {
 			return "", "", true, errors.New("invalid pairing link")
 		}
@@ -90,6 +90,9 @@ func ParseInvite(input string) (serverURL, code string, ok bool, err error) {
 		}
 		if code == "" {
 			return "", "", true, errors.New("pairing link is missing pairing code")
+		}
+		if prefix != "" {
+			return "", "", true, errors.New("pairing link points at a server path (" + prefix + "); the server URL must be an origin like https://host[:port]")
 		}
 		rawOrigin := (&url.URL{Scheme: parsed.Scheme, Host: parsed.Host}).String()
 		origin, err := ValidateURL(rawOrigin)

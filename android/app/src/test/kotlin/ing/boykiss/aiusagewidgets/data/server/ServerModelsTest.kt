@@ -56,7 +56,13 @@ class ServerModelsTest {
         val webInvite = parsePairingInvite("https://kube.tail23234d.ts.net:8787/pair#code=xyz789ABC")
         assertEquals(PairingInvite("https://kube.tail23234d.ts.net:8787", "xyz789ABC"), webInvite)
 
+        // Exact form printed by `cu server pair` (url before code) and the sorted-key form.
+        assertEquals(PairingInvite("https://cu.tail23234d.ts.net", "abc123"), parsePairingInvite("check-usage://pair?url=https%3A%2F%2Fcu.tail23234d.ts.net&code=abc123"))
+        assertEquals(PairingInvite("https://cu.tail23234d.ts.net", "abc123"), parsePairingInvite("check-usage://pair?code=abc123&url=https%3A%2F%2Fcu.tail23234d.ts.net"))
+        assertEquals(PairingInvite("https://cu.tail23234d.ts.net", "abc123"), parsePairingInvite(" https://cu.tail23234d.ts.net/pair/#code=abc123\n"))
+
         assertNull(parsePairingInvite("https://homelab.tail123.ts.net"))
+        assertNull(parsePairingInvite("https://homelab.tail123.ts.net/cu/pair#code=abc123XYZ"))
         assertNull(parsePairingInvite("https://homelab.tail123.ts.net/pair"))
         assertNull(parsePairingInvite("http://public.example.com/pair#code=abc123XYZ"))
         assertNull(parsePairingInvite("check-usage://pair?url=http%3A%2F%2Fpublic.example.com&code=abc123XYZ"))
