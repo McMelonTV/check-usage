@@ -223,3 +223,28 @@ func TestFireworksSupportsSessionAndMonthlySlots(t *testing.T) {
 		t.Fatal("weekly slot should not be supported")
 	}
 }
+
+func TestResetSubtitleTextFitShortensInsteadOfCuttingTheDate(t *testing.T) {
+	now := time.Date(2026, 12, 9, 2, 0, 0, 0, time.UTC)
+	resetAt := time.Date(2026, 12, 16, 5, 17, 0, 0, time.UTC).Unix()
+	used := 25.0
+	row := Row{Metrics: []providers.Metric{{Kind: providers.Percentage, Slot: providers.WeeklySlot, Label: "WEEKLY", Used: &used, ResetAt: &resetAt}}}
+	for _, tc := range []struct {
+		width int
+		want  string
+	}{
+		{40, "7d3h · Dec 16 05:17"},
+		{19, "7d3h · Dec 16 05:17"},
+		{18, "7d3h · Dec 16"},
+		{13, "7d3h · Dec 16"},
+		{12, "7d3h"},
+		{3, "7d…"},
+	} {
+		if got := ResetSubtitleTextFit(row, providers.WeeklySlot, now, tc.width); got != tc.want {
+			t.Errorf("ResetSubtitleTextFit(width=%d) = %q, want %q", tc.width, got, tc.want)
+		}
+	}
+	if got := ResetSubtitleTextFit(row, providers.SessionSlot, now, 10); got != "" {
+		t.Errorf("missing slot should render empty, got %q", got)
+	}
+}

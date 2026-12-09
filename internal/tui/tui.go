@@ -1879,9 +1879,9 @@ func (m Model) renderWideList(width, height int) string {
 			if !m.settings.CompactMode {
 				now := time.Now()
 				subtitle := "  " + cell("", nameWidth) + " " + cell("", providerWidth) + " " + cell("", planWidth) + " " +
-					cell(usage.ResetSubtitleText(row, slots[0], now), usageWidth) + " " +
-					cell(usage.ResetSubtitleText(row, slots[1], now), usageWidth) + " " +
-					cell(usage.ResetSubtitleText(row, slots[2], now), usageWidth) + " "
+					cell(usage.ResetSubtitleTextFit(row, slots[0], now, usageWidth), usageWidth) + " " +
+					cell(usage.ResetSubtitleTextFit(row, slots[1], now, usageWidth), usageWidth) + " " +
+					cell(usage.ResetSubtitleTextFit(row, slots[2], now, usageWidth), usageWidth) + " "
 				// The last column may use the rest of the line; drop the date when it does not fit.
 				lines = append(lines, tuiMutedStyle.Render(subtitle+usage.CreditExpirySubtitle(row, now, width-lipgloss.Width(subtitle))))
 			}

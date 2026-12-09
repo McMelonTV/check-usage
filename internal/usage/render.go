@@ -592,6 +592,25 @@ func ResetSubtitleText(row Row, slot providers.MetricSlot, now time.Time) string
 	return strings.Join(parts, " · ")
 }
 
+// ResetSubtitleTextFit is ResetSubtitleText shortened to fit width: it drops
+// the time of day ("7d2h · Dec 16"), then the date ("7d2h"), rather than
+// letting a column cut the date off mid-way ("7d2h · Dec 16 05:…").
+func ResetSubtitleTextFit(row Row, slot providers.MetricSlot, now time.Time, width int) string {
+	full := ResetSubtitleText(row, slot, now)
+	if lipgloss.Width(full) <= width {
+		return full
+	}
+	metric, ok := MetricForSlot(row, slot)
+	if !ok || metric.IsScoped() || metric.ResetAt == nil {
+		return ansi.Truncate(full, max(0, width), "…")
+	}
+	countdown := ResetCountdownText(metric.ResetAt, now)
+	if dated := countdown + " · " + time.Unix(*metric.ResetAt, 0).In(now.Location()).Format("Jan 2"); lipgloss.Width(dated) <= width {
+		return dated
+	}
+	return ansi.Truncate(countdown, max(0, width), "…")
+}
+
 // CreditExpirySubtitle is the earliest reset-credit expiry in the same
 // "countdown · date" form as usage reset subtitles, or just the countdown
 // when the full text is wider than width.

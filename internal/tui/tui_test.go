@@ -960,9 +960,16 @@ func TestWideListCompactModeShowsResetCountdownInBars(t *testing.T) {
 	}
 	spaced := Model{rows: []usage.Row{row}, settings: storage.Settings{CompactMode: false, BarOrder: "bar_percent_reset"}, width: 110, height: 24}
 	view = ansi.Strip(spaced.renderWideList(110, 22))
-	expectedDate := time.Unix(resetAt, 0).Format("Jan 2 15:04")
-	if !strings.Contains(view, "7d2h") || !strings.Contains(view, "·") || !strings.Contains(view, expectedDate) {
+	// The 18-column bars fit "7d2h · Dec 9 05:17" but not "7d2h · Dec 16 05:17";
+	// the latter must drop the time instead of truncating the date.
+	expectedDate := time.Unix(resetAt, 0).Format("Jan 2")
+	if !strings.Contains(view, "7d2h · "+expectedDate) || strings.Contains(view, "…") {
 		t.Fatalf("spaced wide list lost countdown or reset date (%q):\n%s", expectedDate, view)
+	}
+	wide := Model{rows: []usage.Row{row}, settings: storage.Settings{CompactMode: false, BarOrder: "bar_percent_reset"}, width: 140, height: 24}
+	view = ansi.Strip(wide.renderWideList(140, 22))
+	if fullDate := time.Unix(resetAt, 0).Format("Jan 2 15:04"); !strings.Contains(view, "7d2h · "+fullDate) {
+		t.Fatalf("wide list should show the full reset date (%q):\n%s", fullDate, view)
 	}
 }
 
