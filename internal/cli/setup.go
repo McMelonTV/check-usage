@@ -424,27 +424,42 @@ configureNetwork:
 }
 
 func printPairingOutput(serverURL, code string, showQR bool) {
-	fmt.Println()
+	writePairingOutput(os.Stdout, os.Stderr, serverURL, code, showQR, os.Getenv("NO_COLOR") == "")
+}
+
+// writePairingOutput prints both pairing link forms: the https://<server>/pair
+// web link (what the QR encodes, because phone cameras open it in a browser and
+// the /pair page hands off to the Android app) and the check-usage://pair app
+// link. Both are accepted by `cu connect` and the Android Server dialog.
+func writePairingOutput(stdout, stderr io.Writer, serverURL, code string, showQR, ansi bool) {
+	fmt.Fprintln(stdout)
 	if serverURL != "" {
-		if invite, err := remote.FormatWebInvite(serverURL, code); err == nil {
+		webInvite, webErr := remote.FormatWebInvite(serverURL, code)
+		appInvite, appErr := remote.FormatInvite(serverURL, code)
+		if webErr == nil && appErr == nil {
 			if showQR {
-				if encoded, err := qr.Encode(invite); err == nil {
-					ansi := os.Getenv("NO_COLOR") == ""
-					fmt.Println(encoded.RenderTerminal(ansi))
-					fmt.Println()
+				if encoded, err := qr.Encode(webInvite); err == nil {
+					fmt.Fprintln(stdout, encoded.RenderTerminal(ansi))
+					fmt.Fprintln(stdout, "QR code encodes the web link (scan with the phone camera; the page opens the Android app).")
+					fmt.Fprintln(stdout)
 				}
 			}
-			fmt.Println("Pairing link (scan QR on Android, or paste into `cu connect` / Android Server dialog):")
-			fmt.Println(" ", invite)
-			fmt.Println()
-			fmt.Println("Or enter manually:")
-			fmt.Println("  Server URL:  ", serverURL)
-			fmt.Println("  Pairing code:", code)
-			fmt.Fprintln(os.Stderr, "\nExpires in 10 minutes and can be used once.")
+			fmt.Fprintln(stdout, "Web / Panes link (phone camera, browser, Panes):")
+			fmt.Fprintln(stdout, " ", webInvite)
+			fmt.Fprintln(stdout)
+			fmt.Fprintln(stdout, "App link (Android, `cu connect`):")
+			fmt.Fprintln(stdout, " ", appInvite)
+			fmt.Fprintln(stdout)
+			fmt.Fprintln(stdout, "Either link can be pasted into `cu connect` or the Android Server dialog.")
+			fmt.Fprintln(stdout)
+			fmt.Fprintln(stdout, "Or enter manually:")
+			fmt.Fprintln(stdout, "  Server URL:  ", serverURL)
+			fmt.Fprintln(stdout, "  Pairing code:", code)
+			fmt.Fprintln(stderr, "\nExpires in 10 minutes and can be used once.")
 			return
 		}
 	}
-	fmt.Println(code)
-	fmt.Fprintln(os.Stderr, "Pairing expires in ten minutes and can be used once.")
-	fmt.Fprintln(os.Stderr, "Tip: run `tailscale serve --bg http://127.0.0.1:8787` (or `--https=8787` if port 443 is already in use) or pass `--url https://...` to include a QR code and pairing link.")
+	fmt.Fprintln(stdout, code)
+	fmt.Fprintln(stderr, "Pairing expires in ten minutes and can be used once.")
+	fmt.Fprintln(stderr, "Tip: run `tailscale serve --bg http://127.0.0.1:8787` (or `--https=8787` if port 443 is already in use) or pass `--url https://...` to include a QR code and pairing links.")
 }
