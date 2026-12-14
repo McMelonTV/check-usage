@@ -119,7 +119,7 @@ func ClaudeResetCredits(payload *claudeapi.UsagePayload, now time.Time) (*codexa
 	}
 	credits := &codexapi.ResetCreditsPayload{Credits: []codexapi.ResetCreditDetail{}}
 	if status == nil {
-		return nil, fmt.Errorf("Claude reset credits unavailable: usage response omitted reset status")
+		return nil, fmt.Errorf("Claude banked resets unavailable: usage response omitted reset status")
 	}
 	if !status.Eligible {
 		switch status.IneligibleReason {
@@ -130,7 +130,7 @@ func ClaudeResetCredits(payload *claudeapi.UsagePayload, now time.Time) (*codexa
 			if reason == "" {
 				reason = "eligibility was not confirmed"
 			}
-			return nil, fmt.Errorf("Claude reset credits unavailable: %s", reason)
+			return nil, fmt.Errorf("Claude banked resets unavailable: %s", reason)
 		}
 	}
 	credits.AvailableCount = status.AvailableResets(now)

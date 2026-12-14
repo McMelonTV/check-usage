@@ -120,7 +120,7 @@ func printRootCommandUsage(fs *flag.FlagSet) {
 	fmt.Println("  connect   pair this device with a usage server (accepts a pairing link or URL + code)")
 	fmt.Println("  server    run the setup wizard, serve usage, pair devices, or administer accounts locally")
 	fmt.Println("  accounts  list, rename, or remove shared server accounts")
-	fmt.Println("  resets    show reset-credit details for one account")
+	fmt.Println("  resets    show banked reset details for one account")
 	fmt.Println("  api       call the authenticated server JSON-RPC interface")
 	fmt.Println("  update    update check-usage (and its cu alias) from GitHub Releases")
 	fmt.Println("  version   print the installed check-usage version")

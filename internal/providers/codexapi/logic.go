@@ -151,7 +151,7 @@ func BuildSnapshot(usage *RateLimitStatusPayload, credits *ResetCreditsPayload, 
 
 // CreditsUnavailable is the snapshot's CreditsError when reset credits could
 // not be read.
-const CreditsUnavailable = "Reset credits unavailable"
+const CreditsUnavailable = "Banked resets unavailable"
 
 // SummarizeResetCredits condenses any provider's reset credits into the
 // snapshot metric, or returns CreditsUnavailable when they could not be read.

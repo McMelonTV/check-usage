@@ -151,7 +151,7 @@ func FetchUsage(ctx context.Context, client *http.Client, accessToken, accountID
 
 func FetchResetCredits(ctx context.Context, client *http.Client, accessToken, accountID, userAgent string) (*ResetCreditsPayload, error) {
 	var out ResetCreditsPayload
-	if err := getAuthenticated(ctx, client, ResetCreditsURL, accessToken, accountID, userAgent, true, "reset credits request", &out); err != nil {
+	if err := getAuthenticated(ctx, client, ResetCreditsURL, accessToken, accountID, userAgent, true, "banked resets request", &out); err != nil {
 		return nil, err
 	}
 	return &out, nil

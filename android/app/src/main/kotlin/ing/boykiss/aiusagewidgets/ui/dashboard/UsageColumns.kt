@@ -13,5 +13,5 @@ internal fun usageColumns(windows: List<UsageWindow>): List<UsageColumn> {
         UsageColumn(UsageMetricKind.MONTHLY_WINDOW, "Monthly", windows.filter { it.kind == UsageMetricKind.MONTHLY_WINDOW }),
     )
     val credits = windows.filter { it.kind == UsageMetricKind.RESET_CREDITS }
-    return if (credits.isEmpty()) columns else columns + UsageColumn(UsageMetricKind.RESET_CREDITS, "Credits", credits)
+    return if (credits.isEmpty()) columns else columns + UsageColumn(UsageMetricKind.RESET_CREDITS, "Resets", credits)
 }

@@ -532,7 +532,7 @@ func (service *Service) ResetCredits(ctx context.Context, target string, refresh
 	}
 	definition, ok := providerDefinitions[account.Provider]
 	if !ok || !definition.ResetCredits {
-		return ResetCreditsResult{}, fmt.Errorf("reset credits are unavailable for %s", account.Provider)
+		return ResetCreditsResult{}, fmt.Errorf("banked resets are unavailable for %s", account.Provider)
 	}
 	results, err := service.Usage(ctx, account.ID, refresh)
 	if err != nil {
@@ -545,7 +545,7 @@ func (service *Service) ResetCredits(ctx context.Context, target string, refresh
 		return ResetCreditsResult{}, err
 	}
 	if entry.ResetCredits == nil {
-		return ResetCreditsResult{}, fmt.Errorf("this account's source does not report reset-credit details")
+		return ResetCreditsResult{}, fmt.Errorf("this account's source does not report banked reset details")
 	}
 	return ResetCreditsResult{Account: results[0].Account, Credits: publicResetCredits(entry.ResetCredits), Cached: results[0].Cached || results[0].Error != "" || entry.ResetFetchedAt < entry.FetchedAt}, nil
 }
@@ -567,7 +567,7 @@ func (service *Service) legacyResetCredits(ctx context.Context, target string, r
 	account := &store.Accounts[index]
 	provider, ok := providerDefinitions[account.Provider]
 	if !ok || !provider.ResetCredits {
-		return ResetCreditsResult{}, fmt.Errorf("reset credits are unavailable for %s", account.Provider)
+		return ResetCreditsResult{}, fmt.Errorf("banked resets are unavailable for %s", account.Provider)
 	}
 	entry, cached, err := service.loadCache(account.ID)
 	if err != nil {
@@ -575,7 +575,7 @@ func (service *Service) legacyResetCredits(ctx context.Context, target string, r
 	}
 	if !refresh {
 		if !cached || entry.ResetCredits == nil {
-			return ResetCreditsResult{}, fmt.Errorf("no cached reset credits for account %q", account.Name)
+			return ResetCreditsResult{}, fmt.Errorf("no cached banked resets for account %q", account.Name)
 		}
 		return ResetCreditsResult{Account: account.public(), Credits: publicResetCredits(entry.ResetCredits), Cached: true}, nil
 	}
@@ -594,7 +594,7 @@ func (service *Service) legacyResetCredits(ctx context.Context, target string, r
 			return ResetCreditsResult{}, err
 		}
 		if entry.ResetCredits == nil {
-			return ResetCreditsResult{}, fmt.Errorf("native CLI does not report reset-credit details")
+			return ResetCreditsResult{}, fmt.Errorf("native CLI does not report banked reset details")
 		}
 		return ResetCreditsResult{Account: account.public(), Credits: publicResetCredits(entry.ResetCredits), Cached: entry.FetchedAt < service.now().Unix()}, nil
 	}
@@ -643,7 +643,7 @@ func (service *Service) claudeResetCredits(ctx context.Context, store *accountsS
 		if usage.Error != "" {
 			return ResetCreditsResult{}, errors.New(usage.Error)
 		}
-		return ResetCreditsResult{}, fmt.Errorf("reset credits are unavailable for account %q", account.Name)
+		return ResetCreditsResult{}, fmt.Errorf("banked resets are unavailable for account %q", account.Name)
 	}
 	// Credits not read by this request (throttled, failed, or a malformed
 	// reset block) are the cached ones.
@@ -798,7 +798,7 @@ func (service *Service) usageForAccount(ctx context.Context, account *storedAcco
 	}
 	snapshot := codexapi.BuildSnapshot(usage, snapshotCredits, snapshotCreditsErr, now)
 	if creditsErr != nil {
-		snapshot.CreditsError = "Reset credits unavailable"
+		snapshot.CreditsError = codexapi.CreditsUnavailable
 	}
 	entry.PlanType, entry.RateLimit, entry.FetchedAt = usage.PlanType, usage.RateLimit, now.Unix()
 	providerUsage := codexProviderUsage(usage)
@@ -897,7 +897,7 @@ func claudeSnapshot(entry cacheEntry) *UsageSnapshot {
 	return publicSnapshot(providers.ClaudeSnapshot(*entry.ProviderUsage, entry.ResetCredits, creditsErr, time.Unix(entry.FetchedAt, 0)))
 }
 
-var errResetCreditsNotCached = errors.New("reset credits not cached")
+var errResetCreditsNotCached = errors.New("banked resets not cached")
 
 func rateLimitDelay(err error) (time.Duration, bool) {
 	if delay, limited := claudeapi.RateLimitDelay(err); limited {

@@ -74,7 +74,7 @@ private fun ResetDetailsSheet(account: ProviderAccount, snapshot: ProviderUsageS
         Column(Modifier.fillMaxWidth()) {
             Row(Modifier.fillMaxWidth().padding(horizontal = 24.dp), verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
-                    Text("Reset credits", style = MaterialTheme.typography.headlineSmall)
+                    Text("Banked resets", style = MaterialTheme.typography.headlineSmall)
                     Text(account.displayName, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 TextButton(onClick = { onEvent(DashboardEvent.CloseResets) }) { Text("Done") }
@@ -96,8 +96,8 @@ private fun ResetDetailsSheet(account: ProviderAccount, snapshot: ProviderUsageS
                     }) { Text("Sign in again") }
                 }
                 val credits = snapshot?.resetDetails
-                if (credits == null && !refreshing) item { Text("Refresh to load credit details.", color = MaterialTheme.colorScheme.onSurfaceVariant) }
-                else if (credits?.isEmpty() == true) item { Text("No reset credits for this account.") }
+                if (credits == null && !refreshing) item { Text("Refresh to load banked reset details.", color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                else if (credits?.isEmpty() == true) item { Text("No banked resets for this account.") }
                 else if (credits != null) items(credits.sortedBy { runCatching { Instant.parse(it.expiresAt) }.getOrNull() ?: Instant.MAX }) { credit ->
                     ResetCreditRow(credit)
                 }
@@ -110,7 +110,7 @@ private fun ResetDetailsSheet(account: ProviderAccount, snapshot: ProviderUsageS
 private fun ResetCreditRow(credit: ResetCredit) {
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(credit.title.ifBlank { "Reset credit" }, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+            Text(credit.title.ifBlank { "Banked reset" }, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
             val available = credit.status.equals("available", true)
             Surface(shape = MaterialTheme.shapes.small,
                 color = if (available) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant) {

@@ -181,9 +181,9 @@ private fun AccountIdentity(
     val hasCredits = account.providerId.hasResetCredits
     val credits = snapshot?.credits?.availableCount
     val creditLabel = when (credits) {
-        null -> "Credits unknown"
-        1 -> "1 credit"
-        else -> "$credits credits"
+        null -> "Banked resets unknown"
+        1 -> "1 banked reset"
+        else -> "$credits banked resets"
     }
     val metadata = listOfNotNull(
         providerName.takeUnless { account.displayName.equals(it, ignoreCase = true) },
@@ -231,7 +231,7 @@ private fun AccountIdentity(
                 HorizontalDivider()
             }
             if (hasCredits) {
-                DropdownMenuItem(text = { Text("Reset credits") }, onClick = {
+                DropdownMenuItem(text = { Text("Banked resets") }, onClick = {
                     onMenuChange(false)
                     onEvent(DashboardEvent.OpenResets(account))
                 })

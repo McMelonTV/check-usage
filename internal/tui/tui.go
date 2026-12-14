@@ -1352,7 +1352,7 @@ func (m *Model) armResetConsumption() {
 	}
 	credit := m.resetPayload.Credits[m.creditCursor]
 	if !usage.ResetCreditAvailable(credit) {
-		m.notice = "Only available reset credits can be consumed"
+		m.notice = "Only available banked resets can be consumed"
 		return
 	}
 	key := resetCreditKey(credit)
@@ -2048,7 +2048,7 @@ func (m Model) renderResetSlot(row usage.Row, includeExpiry bool) string {
 
 func (m Model) renderResetsTab(width, height int) string {
 	if len(m.resetAccounts()) == 0 {
-		return m.renderEmpty(width, "No reset-capable accounts", "Reset credits are available only for providers that support them.")
+		return m.renderEmpty(width, "No reset-capable accounts", "Banked resets are available only for providers that support them.")
 	}
 	sidebarWidth := max(3, min(24, width/3))
 	mainWidth := max(4, width-sidebarWidth-2)
@@ -2095,14 +2095,14 @@ func (m Model) renderResetMain(width, height int) string {
 	}
 	lines := []string{tuiTitleStyle.Render(ansi.Truncate(account.Name, width, "…")), tuiMutedStyle.Render(ansi.Truncate(usage.ProviderName(account.Provider), width, "…")), ""}
 	if m.resetLoading && m.resetPayload == nil {
-		lines = append(lines, ansi.Truncate(tuiAccentStyle.Render(spinnerFrame(m.spinnerStep))+"  Loading reset credits…", width, "…"))
+		lines = append(lines, ansi.Truncate(tuiAccentStyle.Render(spinnerFrame(m.spinnerStep))+"  Loading banked resets…", width, "…"))
 		return strings.Join(lines, "\n")
 	}
 	if m.resetLoading {
 		lines = append(lines, ansi.Truncate(tuiAccentStyle.Render(spinnerFrame(m.spinnerStep))+"  Refreshing cached resets…", width, "…"), "")
 	}
 	if m.resetErr != nil && m.resetPayload == nil {
-		lines = append(lines, ansi.Truncate(tuiErrorStyle.Render("Couldn’t load reset credits"), width, "…"), tuiMutedStyle.Render(ansi.Truncate(m.resetErr.Error(), width, "…")))
+		lines = append(lines, ansi.Truncate(tuiErrorStyle.Render("Couldn’t load banked resets"), width, "…"), tuiMutedStyle.Render(ansi.Truncate(m.resetErr.Error(), width, "…")))
 		return strings.Join(lines, "\n")
 	}
 	if m.resetErr != nil {
@@ -2138,7 +2138,7 @@ func (m Model) renderResetMain(width, height int) string {
 		lines = append(lines, tuiMutedStyle.Render(ansi.Truncate(timing, width-2, "…")), "")
 	}
 	if len(credits) == 0 {
-		lines = append(lines, ansi.Truncate(tuiMutedStyle.Render("No reset credits found."), width, "…"))
+		lines = append(lines, ansi.Truncate(tuiMutedStyle.Render("No banked resets found."), width, "…"))
 	}
 	if m.notice != "" {
 		lines = append(lines, noticeStyle(m.notice).Render(ansi.Truncate(m.notice, width, "…")))
