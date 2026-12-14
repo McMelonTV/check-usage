@@ -204,3 +204,23 @@ func TestAgyPlanDueLimitsInteractiveProbes(t *testing.T) {
 		t.Fatal("known plan should be refreshed daily")
 	}
 }
+
+func TestNativeConfigIntervalFloors(t *testing.T) {
+	cases := []struct {
+		config Config
+		want   time.Duration
+	}{
+		{Config{Driver: "codex"}, 30 * time.Second},
+		{Config{Driver: "codex", RefreshSeconds: 10}, 30 * time.Second},
+		{Config{Driver: "codex", RefreshSeconds: 90}, 90 * time.Second},
+		{Config{Driver: "agy"}, 5 * time.Minute},
+		{Config{Driver: "agy", RefreshSeconds: 30}, 5 * time.Minute},
+		{Config{Driver: "json"}, time.Minute},
+		{Config{Driver: "json", RefreshSeconds: 120}, 2 * time.Minute},
+	}
+	for _, tc := range cases {
+		if got := tc.config.Interval(); got != tc.want {
+			t.Fatalf("Config{%s, %ds}.Interval() = %v, want %v", tc.config.Driver, tc.config.RefreshSeconds, got, tc.want)
+		}
+	}
+}

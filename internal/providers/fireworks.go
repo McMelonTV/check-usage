@@ -66,7 +66,7 @@ func verifyFireworksKey(ctx context.Context, client *http.Client, key, userAgent
 		return "", "", err
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return "", "", &HTTPError{Operation: "Fireworks key verification", StatusCode: response.StatusCode, Status: response.Status, Body: httpErrorBody(body)}
+		return "", "", &HTTPError{Operation: "Fireworks key verification", StatusCode: response.StatusCode, Status: response.Status, Body: httpErrorBody(body), RetryAfter: parseRetryAfter(response.Header.Get("Retry-After"))}
 	}
 	accountID := strings.TrimPrefix(strings.TrimSpace(response.Header.Get("x-fireworks-account-id")), "accounts/")
 	if accountID == "" {

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -92,6 +93,7 @@ type HTTPError struct {
 	StatusCode int
 	Status     string
 	Body       string
+	RetryAfter time.Duration
 }
 
 func (err *HTTPError) Error() string {
@@ -244,12 +246,19 @@ func doJSON(client *http.Client, request *http.Request, operation string, output
 		return err
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return &HTTPError{Operation: operation, StatusCode: response.StatusCode, Status: response.Status, Body: httpErrorBody(body)}
+		return &HTTPError{Operation: operation, StatusCode: response.StatusCode, Status: response.Status, Body: httpErrorBody(body), RetryAfter: parseRetryAfter(response.Header.Get("Retry-After"))}
 	}
 	if err := json.Unmarshal(body, output); err != nil {
 		return fmt.Errorf("decode %s response: %w", operation, err)
 	}
 	return nil
+}
+
+func parseRetryAfter(value string) time.Duration {
+	if seconds, err := strconv.Atoi(strings.TrimSpace(value)); err == nil && seconds > 0 {
+		return time.Duration(seconds) * time.Second
+	}
+	return 0
 }
 
 func httpErrorBody(body []byte) string {

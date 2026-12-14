@@ -69,8 +69,11 @@ func (config Config) Validate(provider string) error {
 
 func (config Config) Interval() time.Duration {
 	minimum := time.Minute
-	if config.Driver == "agy" {
+	switch config.Driver {
+	case "agy":
 		minimum = 5 * time.Minute
+	case "codex":
+		minimum = 30 * time.Second
 	}
 	return max(minimum, time.Duration(config.RefreshSeconds)*time.Second)
 }

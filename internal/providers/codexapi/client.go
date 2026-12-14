@@ -8,7 +8,9 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
+	"time"
 )
 
 const (
@@ -27,6 +29,7 @@ type HTTPError struct {
 	StatusCode int
 	Status     string
 	Body       string
+	RetryAfter time.Duration
 }
 
 type DecodeError struct {
@@ -215,5 +218,9 @@ func responseError(operation string, resp *http.Response, body []byte) error {
 	if len(text) > 300 {
 		text = text[:300] + "..."
 	}
-	return &HTTPError{Operation: operation, StatusCode: resp.StatusCode, Status: resp.Status, Body: text}
+	httpErr := &HTTPError{Operation: operation, StatusCode: resp.StatusCode, Status: resp.Status, Body: text}
+	if seconds, err := strconv.Atoi(strings.TrimSpace(resp.Header.Get("Retry-After"))); err == nil && seconds > 0 {
+		httpErr.RetryAfter = time.Duration(seconds) * time.Second
+	}
+	return httpErr
 }

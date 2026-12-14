@@ -32,21 +32,34 @@ type Config struct {
 	Now                func() time.Time
 	NativeFetch        func(context.Context, string, nativecli.Config) (nativecli.Result, error)
 	MinRefreshInterval time.Duration
+	ProviderMinRefresh map[string]time.Duration
+}
+
+// DefaultServerProviderMinRefresh returns per-provider minimum refresh
+// intervals used by the shared usage server.
+func DefaultServerProviderMinRefresh() map[string]time.Duration {
+	return map[string]time.Duration{
+		providers.Codex:      30 * time.Second,
+		providers.OpenCodeGo: 30 * time.Second,
+		providers.DeepSeek:   30 * time.Second,
+		providers.Cursor:     30 * time.Second,
+	}
 }
 
 // Service is the high-level, credential-owning check-usage application API.
 // Its methods are safe for concurrent use within one process.
 type Service struct {
-	nativeFetch     func(context.Context, string, nativecli.Config) (nativecli.Result, error)
-	minRefresh      time.Duration
-	accountsFile    string
-	cacheDir        string
-	client          *http.Client
-	userAgent       string
-	now             func() time.Time
-	mu              sync.Mutex
-	accountLocks    sync.Map
-	browserSessions map[string]cursorapi.LoginSession
+	nativeFetch        func(context.Context, string, nativecli.Config) (nativecli.Result, error)
+	minRefresh         time.Duration
+	providerMinRefresh map[string]time.Duration
+	accountsFile       string
+	cacheDir           string
+	client             *http.Client
+	userAgent          string
+	now                func() time.Time
+	mu                 sync.Mutex
+	accountLocks       sync.Map
+	browserSessions    map[string]cursorapi.LoginSession
 }
 
 // New creates a Service, applying platform defaults to omitted configuration.
@@ -69,13 +82,30 @@ func New(config Config) *Service {
 	if config.NativeFetch == nil {
 		config.NativeFetch = nativecli.Fetch
 	}
+	var providerMinRefresh map[string]time.Duration
+	if len(config.ProviderMinRefresh) > 0 {
+		providerMinRefresh = make(map[string]time.Duration, len(config.ProviderMinRefresh))
+		for provider, interval := range config.ProviderMinRefresh {
+			if interval > 0 {
+				providerMinRefresh[provider] = interval
+			}
+		}
+	}
 	return &Service{
-		minRefresh:   config.MinRefreshInterval,
-		nativeFetch:  config.NativeFetch,
-		accountsFile: config.AccountsFile, cacheDir: config.CacheDir,
+		minRefresh:         config.MinRefreshInterval,
+		providerMinRefresh: providerMinRefresh,
+		nativeFetch:        config.NativeFetch,
+		accountsFile:       config.AccountsFile, cacheDir: config.CacheDir,
 		client: config.HTTPClient, userAgent: config.UserAgent, now: config.Now,
 		browserSessions: make(map[string]cursorapi.LoginSession),
 	}
+}
+
+func (service *Service) minRefreshFor(provider string) time.Duration {
+	if interval, ok := service.providerMinRefresh[provider]; ok && interval > 0 {
+		return interval
+	}
+	return service.minRefresh
 }
 
 // ListAccounts returns public account metadata sorted by display name.
@@ -440,8 +470,9 @@ func (service *Service) usageOne(ctx context.Context, id string, refresh bool) U
 			result.Source = firstNonEmpty(entry.Source, "api")
 		}
 	}
-	if refresh && service.minRefresh > 0 && entry.NextFetchAt <= service.now().Unix() {
-		entry.NextFetchAt = service.now().Add(service.minRefresh).Unix()
+	minRefresh := service.minRefreshFor(account.Provider)
+	if refresh && minRefresh > 0 && entry.NextFetchAt <= service.now().Unix() {
+		entry.NextFetchAt = service.now().Add(minRefresh).Unix()
 		if err := service.saveCache(id, entry); err != nil {
 			result.Error = "Cannot save server usage cache"
 		}
@@ -496,7 +527,7 @@ func (service *Service) ResetCredits(ctx context.Context, target string, refresh
 	}
 	account := store.Accounts[index]
 	unlock()
-	if account.AuthData.Native == nil && service.minRefresh == 0 {
+	if account.AuthData.Native == nil && service.minRefreshFor(account.Provider) == 0 {
 		return service.legacyResetCredits(ctx, target, refresh)
 	}
 	definition, ok := providerDefinitions[account.Provider]
@@ -621,7 +652,8 @@ func (service *Service) claudeResetCredits(ctx context.Context, store *accountsS
 }
 
 func (service *Service) usageForAccount(ctx context.Context, account *storedAccount, refresh bool) (UsageResult, bool, error) {
-	if refresh && service.minRefresh > 0 && account.AuthData.Native == nil && account.Provider != providers.Claude {
+	minRefresh := service.minRefreshFor(account.Provider)
+	if refresh && minRefresh > 0 && account.AuthData.Native == nil && account.Provider != providers.Claude {
 		entry, exists, err := service.loadCache(account.ID)
 		if err != nil {
 			return UsageResult{}, false, err
@@ -629,7 +661,7 @@ func (service *Service) usageForAccount(ctx context.Context, account *storedAcco
 		if exists && entry.NextFetchAt > service.now().Unix() && entry.FetchedAt == 0 {
 			return UsageResult{}, false, fmt.Errorf("provider refresh is backing off; try again later")
 		}
-		if exists && entry.FetchedAt > 0 && (entry.NextFetchAt > service.now().Unix() || service.now().Before(time.Unix(entry.FetchedAt, 0).Add(service.minRefresh))) {
+		if exists && entry.FetchedAt > 0 && (entry.NextFetchAt > service.now().Unix() || service.now().Before(time.Unix(entry.FetchedAt, 0).Add(minRefresh))) {
 			return service.usageForAccount(ctx, account, false)
 		}
 	}
@@ -675,6 +707,12 @@ func (service *Service) usageForAccount(ctx context.Context, account *storedAcco
 			usage, err = fetchAPIKeyUsage(ctx, service.client, *account, service.userAgent)
 		}
 		if err != nil {
+			if delay, limited := rateLimitDelay(err); limited {
+				entry.NextFetchAt = service.now().Add(delay).Unix()
+				if saveErr := service.saveCache(account.ID, entry); saveErr != nil {
+					return UsageResult{}, false, saveErr
+				}
+			}
 			if cached && entry.ProviderUsage != nil {
 				cachedUsage := *entry.ProviderUsage
 				resultAccount := account.public()
@@ -713,6 +751,12 @@ func (service *Service) usageForAccount(ctx context.Context, account *storedAcco
 
 	changed, err := service.refreshCredentials(ctx, account)
 	if err != nil {
+		if delay, limited := rateLimitDelay(err); limited {
+			entry.NextFetchAt = service.now().Add(delay).Unix()
+			if saveErr := service.saveCache(account.ID, entry); saveErr != nil {
+				return UsageResult{}, false, saveErr
+			}
+		}
 		if result, ok := cachedUsageResult(account, entry, cached); ok {
 			result.Error = err.Error()
 			return result, false, nil
@@ -735,6 +779,12 @@ func (service *Service) usageForAccount(ctx context.Context, account *storedAcco
 	}()
 	requests.Wait()
 	if usageErr != nil {
+		if delay, limited := rateLimitDelay(usageErr); limited {
+			entry.NextFetchAt = service.now().Add(delay).Unix()
+			if saveErr := service.saveCache(account.ID, entry); saveErr != nil {
+				return UsageResult{}, changed, saveErr
+			}
+		}
 		if result, ok := cachedUsageResult(account, entry, cached); ok {
 			result.Error = usageErr.Error()
 			return result, changed, nil
@@ -848,6 +898,25 @@ func claudeSnapshot(entry cacheEntry) *UsageSnapshot {
 }
 
 var errResetCreditsNotCached = errors.New("reset credits not cached")
+
+func rateLimitDelay(err error) (time.Duration, bool) {
+	if delay, limited := claudeapi.RateLimitDelay(err); limited {
+		return delay, true
+	}
+	var codexErr *codexapi.HTTPError
+	if errors.As(err, &codexErr) && codexErr.StatusCode == http.StatusTooManyRequests {
+		return max(codexErr.RetryAfter, claudeapi.RateLimitBackoff), true
+	}
+	var cursorErr *cursorapi.HTTPError
+	if errors.As(err, &cursorErr) && cursorErr.StatusCode == http.StatusTooManyRequests {
+		return max(cursorErr.RetryAfter, claudeapi.RateLimitBackoff), true
+	}
+	var providerErr *providers.HTTPError
+	if errors.As(err, &providerErr) && providerErr.StatusCode == http.StatusTooManyRequests {
+		return max(providerErr.RetryAfter, claudeapi.RateLimitBackoff), true
+	}
+	return 0, false
+}
 
 func setClaudeCredentials(account *storedAccount, credentials claudeapi.Credentials) {
 	account.AuthData.AccessToken = stringPointer(credentials.AccessToken)

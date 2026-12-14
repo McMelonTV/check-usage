@@ -36,7 +36,7 @@ Read-only is the default. The explicit `write` capability permits only shared ac
 
 ### Usage schema and refresh behavior
 
-`refresh` defaults to `true`. With `false`, usage and reset reads use the server cache without provider network access or native CLI probes. With `true`, calls still respect minimum intervals and backoff. The server uses at least one minute between provider reads; Claude and native Antigravity use at least five minutes. Overlapping usage requests for an account share the cache. Slow usage probes do not hold the account catalog lock, and up to four accounts refresh concurrently.
+`refresh` defaults to `true`. With `false`, usage and reset reads use the server cache without provider network access or native CLI probes. With `true`, calls still respect minimum intervals and backoff. The server enforces at least 30 seconds between reads for Codex, OpenCode Go, DeepSeek, and Cursor; at least one minute for other standard providers; and at least five minutes for Claude and native Antigravity (plus `Retry-After`/5-minute backoff on HTTP 429). Overlapping usage requests for an account share the cache. Slow usage probes do not hold the account catalog lock, and up to four accounts refresh concurrently.
 
 Each `UsageResult` contains:
 
