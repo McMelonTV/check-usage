@@ -187,7 +187,7 @@ class UsageRepository(
                 }
             }
             val provider = providers.require(account.providerId) as? CodexUsageProvider
-                ?: return@withLock Result.failure(IllegalArgumentException("Reset credits are unavailable for this provider"))
+                ?: return@withLock Result.failure(IllegalArgumentException("Banked resets are unavailable for this provider"))
             val cached = snapshot(accountId) ?: ProviderUsageSnapshot(account.providerId, account.id,
                 emptyList(), null, 0, DataFreshness.STALE)
             try {

@@ -24,7 +24,7 @@ func RefreshResetCredits(account storage.Account, client *http.Client) (storage.
 		return account, false, nil, err
 	}
 	if !provider.ResetCredits {
-		return account, false, nil, fmt.Errorf("reset credits are unavailable for %s accounts", provider.Name)
+		return account, false, nil, fmt.Errorf("banked resets are unavailable for %s accounts", provider.Name)
 	}
 	if provider.ID == providers.Claude {
 		return refreshClaudeResetCredits(account, client)

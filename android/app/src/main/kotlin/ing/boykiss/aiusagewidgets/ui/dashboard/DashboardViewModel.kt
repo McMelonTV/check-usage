@@ -220,7 +220,7 @@ class DashboardViewModel(private val container: AppContainer, private val contex
                 updateWidgets()
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
-                mutable.update { it.copy(notice = error.message ?: "Could not read reset credits") }
+                mutable.update { it.copy(notice = error.message ?: "Could not read banked resets") }
             } finally { mutable.update { it.copy(refreshingResets = false) } }
         }
     }

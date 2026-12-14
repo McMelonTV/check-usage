@@ -1,4 +1,4 @@
 <resources>
     <string name="app_name">AI Usage Widgets</string>
-    <string name="widget_description">Usage limits and reset credits for a connected account</string>
+    <string name="widget_description">Usage limits and banked resets for a connected account</string>
 </resources>

@@ -35,6 +35,7 @@ class UsageColumnsTest {
         val columns = usageColumns(listOf(sonnet, credits, opus))
         assertEquals(listOf(sonnet, opus), columns[1].windows)
         assertNull(columns[1].windows[0].remainingPercent)
+        assertEquals("Resets", columns.last().label)
         assertEquals(listOf(credits), columns.last().windows)
         assertEquals(3, columns.sumOf { it.windows.size })
     }

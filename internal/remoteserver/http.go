@@ -141,7 +141,7 @@ func (handler *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if response.Error != nil && request.Method == "resets.get" {
-		response.Error.Data = "Reset credits unavailable; check this account on the server."
+		response.Error.Data = "Banked resets unavailable; check this account on the server."
 	}
 	_ = json.NewEncoder(w).Encode(response)
 }

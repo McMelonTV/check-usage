@@ -25,10 +25,10 @@ Every HTTP JSON-RPC request requires `"jsonrpc":"2.0"` and an `id`. Notification
 | Method | Params | Permission / result |
 | --- | --- | --- |
 | `rpc.discover` | `{}` | Read: protocol version, server ID, network method names and device access |
-| `providers.list` | `{}` | Read: provider IDs, names and reset-credit capability |
+| `providers.list` | `{}` | Read: provider IDs, names and banked-reset capability |
 | `accounts.list` | `{}` | Read: public account array |
 | `usage.get` | `{"account":"optional id/name/email","refresh":true}` | Read: one result per selected account; omitting `account` selects all |
-| `resets.get` | `{"account":"id/name/email","refresh":true}` | Read: available reset-credit details |
+| `resets.get` | `{"account":"id/name/email","refresh":true}` | Read: available banked reset details |
 | `accounts.rename` | `{"account":"id/name/email","new_name":"..."}` | Write: mutation and public account |
 | `accounts.remove` | `{"account":"id/name/email"}` | Write: mutation and removed public account |
 
@@ -42,7 +42,7 @@ Each `UsageResult` contains:
 
 - `account`: public identity and plan metadata.
 - `metrics`: percentage or text metrics, each with `kind`, `slot`, and `label`; optional `scope`, `used_percent`, `reset_at`, and `text`.
-- `snapshot`: optional usage windows and reset-credit summary.
+- `snapshot`: optional usage windows and banked-reset summary.
 - `fetched_at_epoch_millis`: time of the last successful measurement, when known.
 - `retry_at_epoch_millis`: earliest next refresh, when set.
 - `source`: `native_cli`, `api`, or `api_fallback`, when known.
@@ -137,9 +137,9 @@ Claude accounts sign in with a pasted authorization code instead of a device cod
 
 The `session_id` contains the PKCE verifier for this login, so keep it private to the calling process and discard it afterward.
 
-### Reset credits
+### Banked resets
 
-Codex and Claude accounts support `resets.get` when their source reports the details, and their `usage.get` results include a `snapshot` whose `credits.available_count` is the number of resets usable now. For Claude these are limit resets (grants that refill the 5-hour or weekly limit early). They arrive in the same rate-limited usage response as the metrics, so Claude needs no extra request, and a `resets.get` refresh within the usage throttle returns the cached credits with `cached: true`. Each Claude reset is one credit: `title` is the grant label, and `granted_at` and `expires_at` are the grant's start and end. Confirmed ineligible accounts report zero credits. A missing reset-status block or a refused client surface reports reset credits as unavailable and preserves any previously cached balance. Native Codex exposes the available count and individual credits but may omit `total_earned_count`; an omitted total means unknown. Native sources without reset details return an unavailable error. Claiming resets is not supported.
+Codex and Claude accounts support `resets.get` when their source reports the details, and their `usage.get` results include a `snapshot` whose `credits.available_count` is the number of banked resets usable now (the JSON wire fields and Go API keep the `credits`/`ResetCredits` names for compatibility). For Claude these are limit resets (grants that refill the 5-hour or weekly limit early). They arrive in the same rate-limited usage response as the metrics, so Claude needs no extra request, and a `resets.get` refresh within the usage throttle returns the cached banked resets with `cached: true`. Each Claude reset is one entry in `credits`: `title` is the grant label, and `granted_at` and `expires_at` are the grant's start and end. Confirmed ineligible accounts report zero banked resets. A missing reset-status block or a refused client surface reports banked resets as unavailable and preserves any previously cached balance. Native Codex exposes the available count and individual banked resets but may omit `total_earned_count`; an omitted total means unknown. Native sources without reset details return an unavailable error. Claiming resets is not supported.
 
 ## Go package
 

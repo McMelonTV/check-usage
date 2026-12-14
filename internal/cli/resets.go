@@ -62,15 +62,15 @@ func runResetsCommand(args []string) int {
 func printResetCreditsDetails(account storage.Account, payload *codexapi.ResetCreditsPayload, now time.Time) {
 	fmt.Printf("%s %s\n", usage.HeaderText("Account:"), account.Name)
 	fmt.Printf("%s %s\n", usage.HeaderText("Email:"), usage.ValueOrDash(account.Email))
-	fmt.Printf("%s %s\n", usage.HeaderText("Available reset credits:"), usage.ColorizeAvailableResetCreditCount(payload.AvailableCount))
+	fmt.Printf("%s %s\n", usage.HeaderText("Available banked resets:"), usage.ColorizeAvailableResetCreditCount(payload.AvailableCount))
 	if !payload.TotalEarnedUnknown {
-		fmt.Printf("%s %d\n", usage.HeaderText("Total earned reset credits:"), payload.TotalEarnedCount)
+		fmt.Printf("%s %d\n", usage.HeaderText("Total earned banked resets:"), payload.TotalEarnedCount)
 	}
 
 	credits := usage.FilteredResetCredits(payload.Credits)
 	if len(credits) == 0 {
 		fmt.Println()
-		fmt.Println("No available reset credits found.")
+		fmt.Println("No available banked resets found.")
 		return
 	}
 
