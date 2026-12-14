@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const BaseURL = "https://api2.cursor.sh"
@@ -19,6 +20,7 @@ const dashboardPath = "/aiserver.v1.DashboardService/"
 type HTTPError struct {
 	Operation  string
 	StatusCode int
+	RetryAfter time.Duration
 }
 
 func (err *HTTPError) Error() string {
@@ -65,7 +67,11 @@ func requestJSON(ctx context.Context, client *http.Client, path, token string, i
 	defer response.Body.Close()
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		// Auth failures may reflect credentials, so omit server bodies.
-		return &HTTPError{Operation: path, StatusCode: response.StatusCode}
+		httpErr := &HTTPError{Operation: path, StatusCode: response.StatusCode}
+		if seconds, err := strconv.Atoi(strings.TrimSpace(response.Header.Get("Retry-After"))); err == nil && seconds > 0 {
+			httpErr.RetryAfter = time.Duration(seconds) * time.Second
+		}
+		return httpErr
 	}
 	if err := json.NewDecoder(io.LimitReader(response.Body, 1024*1024)).Decode(output); err != nil {
 		return fmt.Errorf("decode Cursor %s response: %w", path, err)

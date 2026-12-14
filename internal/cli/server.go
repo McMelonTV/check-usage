@@ -77,7 +77,12 @@ func runServerCommand(args []string) int {
 		if len(rest) != 0 {
 			return 2
 		}
-		service := usageapi.New(usageapi.Config{AccountsFile: config.AccountsFile, CacheDir: config.CacheDir, MinRefreshInterval: time.Minute})
+		service := usageapi.New(usageapi.Config{
+			AccountsFile:       config.AccountsFile,
+			CacheDir:           config.CacheDir,
+			MinRefreshInterval: time.Minute,
+			ProviderMinRefresh: usageapi.DefaultServerProviderMinRefresh(),
+		})
 		handler := &remoteserver.Handler{Config: config, Service: service}
 		server := &http.Server{Addr: config.Listen, Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 3 * time.Minute, IdleTimeout: time.Minute, MaxHeaderBytes: 16 << 10}
 		signals, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -551,5 +552,179 @@ func TestClaudeResetCreditsFromUsage(t *testing.T) {
 	encoded, _ = json.Marshal(response.Result)
 	if response.Error != nil || !strings.Contains(string(encoded), `"available_count":1`) || !strings.Contains(string(encoded), `"title":"Live"`) {
 		t.Fatalf("resets.get = %s, %#v", encoded, response.Error)
+	}
+}
+
+func TestServerProviderMinRefreshIntervals(t *testing.T) {
+	now := time.Date(2026, 12, 14, 13, 0, 0, 0, time.UTC)
+	var countsMu sync.Mutex
+	counts := map[string]int{}
+	inc := func(provider string) {
+		countsMu.Lock()
+		counts[provider]++
+		countsMu.Unlock()
+	}
+	cursorToken := testJWT(t, map[string]any{"exp": now.Add(time.Hour).Unix()})
+	client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		switch {
+		case req.URL.Path == "/backend-api/wham/usage":
+			inc(providers.Codex)
+			return jsonResponse(200, `{"plan_type":"pro","rate_limit":{"primary_window":{"used_percent":10,"limit_window_seconds":18000}}}`), nil
+		case req.URL.Path == "/backend-api/wham/rate-limit-reset-credits":
+			return jsonResponse(200, `{"available_count":0,"total_earned_count":0,"credits":[]}`), nil
+		case req.URL.Host == "opencode.ai":
+			inc(providers.OpenCodeGo)
+			return jsonResponse(200, `{"usage":{"rolling":{"percent":12,"resetsAt":"2026-12-14T18:00:00Z"},"weekly":{"percent":20,"resetsAt":"2026-12-20T00:00:00Z"},"monthly":{"percent":30,"resetsAt":"2027-01-01T00:00:00Z"}}}`), nil
+		case req.URL.Host == "api.deepseek.com":
+			inc(providers.DeepSeek)
+			return jsonResponse(200, `{"is_available":true,"balance_infos":[{"currency":"USD","total_balance":"10.00"}]}`), nil
+		case req.URL.Path == "/aiserver.v1.DashboardService/GetCurrentPeriodUsage":
+			inc(providers.Cursor)
+			return jsonResponse(200, `{"billingCycleEnd":1800000000000,"planUsage":{"autoPercentUsed":15,"apiPercentUsed":5}}`), nil
+		case req.URL.Path == "/aiserver.v1.DashboardService/GetPlanInfo":
+			return jsonResponse(200, `{"planInfo":{"planName":"Pro","billingCycleEnd":1800000000000}}`), nil
+		case req.URL.Path == "/verifyApiKey":
+			inc(providers.Fireworks)
+			resp := jsonResponse(200, ``)
+			resp.Header.Set("x-fireworks-account-id", "accounts/acct-1")
+			resp.Header.Set("x-fireworks-developer-email", "dev@example.com")
+			return resp, nil
+		case req.URL.Path == "/v1/accounts/acct-1/nexusPlans":
+			return jsonResponse(200, `{"nexusPlans":[{"tier":"ENTERPRISE","state":"ACTIVE"}]}`), nil
+		default:
+			t.Fatalf("unexpected request: %s", req.URL.String())
+			return nil, nil
+		}
+	})}
+	dir := t.TempDir()
+	service := New(Config{
+		AccountsFile:       filepath.Join(dir, "accounts.json"),
+		CacheDir:           filepath.Join(dir, "cache"),
+		HTTPClient:         client,
+		Now:                func() time.Time { return now },
+		MinRefreshInterval: time.Minute,
+		ProviderMinRefresh: DefaultServerProviderMinRefresh(),
+	})
+	codexToken := testJWT(t, map[string]any{"exp": now.Add(time.Hour).Unix()})
+	if err := service.saveAccounts(&accountsStore{Accounts: []storedAccount{
+		{ID: "codex-1", Name: "Codex", Provider: providers.Codex, AuthData: authData{Type: "chatgpt", AccessToken: &codexToken, RefreshToken: new("rt")}},
+		{ID: "opencode-1", Name: "OpenCode", Provider: providers.OpenCodeGo, AuthData: authData{Type: "api_key", APIKey: new("ok")}},
+		{ID: "deepseek-1", Name: "DeepSeek", Provider: providers.DeepSeek, AuthData: authData{Type: "api_key", APIKey: new("dk")}},
+		{ID: "cursor-1", Name: "Cursor", Provider: providers.Cursor, AuthData: authData{Type: "api_key", APIKey: new("ck"), AccessToken: &cursorToken}},
+		{ID: "fireworks-1", Name: "Fireworks", Provider: providers.Fireworks, AuthData: authData{Type: "api_key", APIKey: new("fk")}},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Initial refresh hits every provider once.
+	results, err := service.Usage(context.Background(), "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range results {
+		if r.Error != "" || r.Cached {
+			t.Fatalf("initial refresh failed for %s: %#v", r.Account.Provider, r)
+		}
+		wantRetry := now.Add(30 * time.Second).UnixMilli()
+		if r.Account.Provider == providers.Fireworks {
+			wantRetry = now.Add(time.Minute).UnixMilli()
+		}
+		if r.RetryAtMillis != wantRetry {
+			t.Fatalf("%s RetryAtMillis = %d, want %d", r.Account.Provider, r.RetryAtMillis, wantRetry)
+		}
+	}
+
+	// At +15s, all five are served from cache.
+	now = now.Add(15 * time.Second)
+	results, err = service.Usage(context.Background(), "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range results {
+		if !r.Cached {
+			t.Fatalf("%s bypassed cooldown at +15s", r.Account.Provider)
+		}
+	}
+
+	// At +30s, codex/opencode/deepseek/cursor refresh, while fireworks remains cached.
+	now = now.Add(15 * time.Second)
+	results, err = service.Usage(context.Background(), "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range results {
+		wantCached := r.Account.Provider == providers.Fireworks
+		if r.Cached != wantCached {
+			t.Fatalf("%s at +30s cached=%v, want %v", r.Account.Provider, r.Cached, wantCached)
+		}
+	}
+	for _, p := range []string{providers.Codex, providers.OpenCodeGo, providers.DeepSeek, providers.Cursor} {
+		if counts[p] != 2 {
+			t.Fatalf("%s fetch count at +30s = %d, want 2", p, counts[p])
+		}
+	}
+	if counts[providers.Fireworks] != 1 {
+		t.Fatalf("fireworks fetch count at +30s = %d, want 1", counts[providers.Fireworks])
+	}
+
+	// At +60s, fireworks refreshes too.
+	now = now.Add(30 * time.Second)
+	if _, err := service.Usage(context.Background(), "fireworks-1", true); err != nil {
+		t.Fatal(err)
+	}
+	if counts[providers.Fireworks] != 2 {
+		t.Fatalf("fireworks fetch count at +60s = %d, want 2", counts[providers.Fireworks])
+	}
+}
+
+func TestNonClaudeRateLimitBackoffHonorsRetryAfter(t *testing.T) {
+	now := time.Date(2026, 12, 14, 13, 0, 0, 0, time.UTC)
+	calls := 0
+	limited := false
+	client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		calls++
+		if limited {
+			resp := jsonResponse(http.StatusTooManyRequests, `{"error":"rate limited"}`)
+			resp.Header.Set("Retry-After", "420")
+			return resp, nil
+		}
+		return jsonResponse(200, `{"is_available":true,"balance_infos":[{"currency":"USD","total_balance":"5.00"}]}`), nil
+	})}
+	dir := t.TempDir()
+	service := New(Config{
+		AccountsFile:       filepath.Join(dir, "accounts.json"),
+		CacheDir:           filepath.Join(dir, "cache"),
+		HTTPClient:         client,
+		Now:                func() time.Time { return now },
+		MinRefreshInterval: time.Minute,
+		ProviderMinRefresh: DefaultServerProviderMinRefresh(),
+	})
+	saved, err := service.SaveAPIKeyAccount(APIKeyAccount{Provider: providers.DeepSeek, APIKey: "dk", Name: "DeepSeek"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.Usage(context.Background(), saved.Account.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	now, limited = now.Add(30*time.Second), true
+	results, err := service.Usage(context.Background(), saved.Account.ID, true)
+	if err != nil || results[0].Error == "" || !results[0].Cached {
+		t.Fatalf("expected cached fallback with 429 error, got %#v, %v", results, err)
+	}
+	wantRetry := now.Add(420 * time.Second).UnixMilli()
+	if results[0].RetryAtMillis != wantRetry {
+		t.Fatalf("RetryAtMillis = %d, want %d", results[0].RetryAtMillis, wantRetry)
+	}
+	// Still backing off 2 minutes later (despite 30s normal interval).
+	now = now.Add(2 * time.Minute)
+	results, err = service.Usage(context.Background(), saved.Account.ID, true)
+	if err != nil || !results[0].Cached || calls != 2 {
+		t.Fatalf("request bypassed 429 backoff: calls=%d results=%#v err=%v", calls, results, err)
+	}
+	// After 420s total backoff, requests resume.
+	now, limited = now.Add(5*time.Minute), false
+	results, err = service.Usage(context.Background(), saved.Account.ID, true)
+	if err != nil || results[0].Cached || results[0].Error != "" || calls != 3 {
+		t.Fatalf("failed to resume after 429 backoff: calls=%d results=%#v err=%v", calls, results, err)
 	}
 }
