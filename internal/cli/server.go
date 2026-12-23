@@ -102,8 +102,24 @@ func runServerCommand(args []string) int {
 			defer stop()
 			_ = server.Shutdown(shutdown)
 		}()
+		listener, err := net.Listen("tcp", config.Listen)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "error:", err)
+			return 1
+		}
 		fmt.Println("Usage server listening on", config.Listen)
-		if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		refreshStopped := make(chan struct{})
+		go func() {
+			defer close(refreshStopped)
+			refreshPeriodically(ctx, usageRefreshInterval, func(ctx context.Context) { refreshAllUsage(ctx, service) })
+		}()
+		err = server.Serve(listener)
+		cancel()
+		select {
+		case <-refreshStopped:
+		case <-time.After(usageRefreshGrace):
+		}
+		if err != nil && err != http.ErrServerClosed {
 			fmt.Fprintln(os.Stderr, "error:", err)
 			return 1
 		}
