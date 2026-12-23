@@ -114,6 +114,8 @@ tailscale serve --bg http://127.0.0.1:8787
 
 > **Note:** Without user lingering, systemd stops the service when your last login session on the host ends, and remote devices can no longer reach the server. `service install`, `server setup`, and `cu update` enable it with `loginctl enable-linger` when allowed; otherwise they print the `sudo loginctl enable-linger <user>` command to run.
 
+**Background refresh:** The server refreshes every account when it starts and then once an hour, even with no client connected. This keeps cached usage recent and renews Claude and Codex logins before they lapse. Failures are written to the server log.
+
 **Live updates:** Server account files use cross-process locking and atomic writes, so you can run `server accounts ...`, `server pair`, and `server devices ...` while the server or systemd service is running.
 
 ### Provider logins, API keys, and native fallbacks
