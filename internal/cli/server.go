@@ -215,6 +215,20 @@ func runServerPair(configPath string, config remoteserver.Config, args []string)
 }
 
 func runServerDevices(config remoteserver.Config, rest []string) int {
+	if len(rest) >= 1 && rest[0] == "create" {
+		if len(rest) != 2 || strings.TrimSpace(rest[1]) == "" || strings.HasPrefix(rest[1], "-") {
+			fmt.Fprintln(os.Stderr, "usage: check-usage server devices create <name>")
+			return 2
+		}
+		device, err := remoteserver.ProvisionLocalDevice(config, rest[1], false, time.Now())
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "error:", err)
+			return 1
+		}
+		fmt.Println(device.Token)
+		fmt.Fprintln(os.Stderr, "Read-only token for", device.Device.Name+". It is not shown again; send it as a bearer token.")
+		return 0
+	}
 	if len(rest) >= 1 && rest[0] == "revoke" {
 		if len(rest) != 2 {
 			fmt.Fprintln(os.Stderr, "usage: check-usage server devices revoke <device-id-or-name>")
@@ -237,7 +251,7 @@ func runServerDevices(config remoteserver.Config, rest []string) int {
 	setDoubleDashFlagUsage(fs)
 	asJSON := fs.Bool("json", false, "output devices as JSON")
 	if fs.Parse(listArgs) != nil || fs.NArg() != 0 {
-		fmt.Fprintln(os.Stderr, "usage: check-usage server devices [list [--json] | revoke <device-id-or-name>]")
+		fmt.Fprintln(os.Stderr, "usage: check-usage server devices [list [--json] | create <name> | revoke <device-id-or-name>]")
 		return 2
 	}
 	devices, err := remoteserver.ListDevices(config)
@@ -440,7 +454,7 @@ func printServerCommandUsage() {
 	fmt.Println("  check-usage server [--config path] setup")
 	fmt.Println("  check-usage server [--config path] serve")
 	fmt.Println("  check-usage server [--config path] pair [device-name] [--allow-account-changes] [--url https://...]")
-	fmt.Println("  check-usage server [--config path] devices [list [--json] | revoke <id-or-name>]")
+	fmt.Println("  check-usage server [--config path] devices [list [--json] | create <name> | revoke <id-or-name>]")
 	fmt.Println("  check-usage server [--config path] accounts <add|list|native|login|reauth|rename|remove> [flags]")
 	fmt.Println("  check-usage server [--config path] service <install|status|uninstall>")
 	fmt.Println("  check-usage server [--config path] init")

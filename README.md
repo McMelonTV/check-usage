@@ -241,6 +241,16 @@ List or revoke devices independently on the homelab (by name or ID; pass `--json
 - Pairing Android to a different server replaces its local account cache and widget assignments.
 - **Upgrading from an older client-only version:** Previous local provider sign-ins on CLI or Android devices are not uploaded automatically—configure your accounts on the homelab server, then pair each device.
 
+### Use it as a usage source in T3 Code
+
+The server can feed the limits of all its accounts to T3 Code. Create a read-only token on the homelab:
+
+```bash
+./check-usage server devices create t3-code
+```
+
+In T3 Code, add an **HTTP** usage limit source with the URL `https://homelab.your-tailnet.ts.net/v1/quota` and that token. Revoke it with `check-usage server devices revoke t3-code`.
+
 ## Terminal client
 
 ```bash

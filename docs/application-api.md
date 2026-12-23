@@ -13,6 +13,9 @@ Create a pairing code locally with `check-usage server pair laptop` (or `--name 
 | `POST /v1/pair` | One-use pairing code | `{"code":"..."}` → `{"server_id":"...","token":"...","device":{...}}` |
 | `GET /v1/info` | `Authorization: Bearer DEVICE_TOKEN` | Server ID, protocol version, public device metadata and access |
 | `POST /v1/rpc` | `Authorization: Bearer DEVICE_TOKEN` | One JSON-RPC 2.0 request → one response |
+| `GET /v1/quota` | `Authorization: Bearer DEVICE_TOKEN` | Limits of every account, in the T3 Code HTTP usage source format |
+
+`/v1/quota` returns `{"version":1,"accounts":[{"id":"...","label":"...","windows":[{"id":"...","kind":"session|weekly|monthly|other","label":"...","usedPercent":25,"resetsAt":"RFC 3339"}]}]}`. It refreshes accounts under the usual minimum interval and answers within about eight seconds, using the last reading for accounts still refreshing. Labels end in `(outdated)` when the reading is over 15 minutes old and `(unavailable)` when there is none. Text-only metrics, such as balances, are left out. `check-usage server devices create NAME` prints a read-only token for clients that cannot pair.
 
 Send JSON bodies with `Content-Type: application/json`. Tokens belong in the authorization header. Query parameters and browser `Origin` headers are rejected. Requests are limited to 1 MiB; the bundled clients bound responses to 4 MiB and refuse redirects. HTTP responses include `Cache-Control: no-store` and `X-Check-Usage-Server-ID`; clients retain the paired server ID and require explicit reconnection if it changes.
 

@@ -90,6 +90,14 @@ func (handler *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"server_id": handler.Config.ServerID, "protocol_version": usageapi.ProtocolVersion, "device": device})
 		return
 	}
+	if r.URL.Path == "/v1/quota" {
+		if r.Method != http.MethodGet {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		handler.serveQuota(w, r, now, quotaWait)
+		return
+	}
 	if r.URL.Path != "/v1/rpc" {
 		w.WriteHeader(404)
 		return
