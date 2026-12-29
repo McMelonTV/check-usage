@@ -4,6 +4,13 @@ A self-hosted AI usage server with a terminal dashboard (`check-usage`) and an A
 
 Run the server on your homelab alongside your signed-in AI CLIs and provider credentials. Every paired laptop or phone reads from the same account catalog and shared usage cache over your Tailscale tailnet—without storing provider credentials on client devices. Device display settings and cached snapshots stay local.
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: light)" srcset=".github/assets/tui-usage-light.png">
+    <img src=".github/assets/tui-usage-dark.png" alt="check-usage terminal dashboard showing remaining session, weekly and monthly limits for Antigravity, Claude, Codex, Cursor and Vercel accounts" width="900">
+  </picture>
+</p>
+
 ## Supported providers
 
 | Provider | Collection method | Server registration |
@@ -270,6 +277,13 @@ cu api usage.get '{"refresh":true}'                # Call the authenticated HTTP
 cu update                                          # Self-update from GitHub Releases
 cu version                                         # Show installed version
 ```
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: light)" srcset=".github/assets/tui-settings-light.png">
+    <img src=".github/assets/tui-settings-dark.png" alt="check-usage terminal dashboard Settings tab" width="900">
+  </picture>
+</p>
 
 - **Dashboard controls:** Switch between **Usage**, **Resets**, and **Settings** tabs. Press `r` to refresh, `e` to rename a shared account, `d` twice to remove it (when permitted), and `q` to quit. Display preferences stay local to each terminal client.
 - **Caching & rate limits:** Clients display cached usage immediately and mark it stale when offline. Manual refreshes share the server cache and coalesce overlapping requests, enforcing minimum refresh intervals (**≥ 5 minutes** for native Antigravity and Claude; **≥ 30 seconds** for Codex, OpenCode Go, DeepSeek, and Cursor; **≥ 1 minute** for other providers) with automatic backoff on HTTP 429 responses. Failed probes back off while retaining the last measured values, and slow providers do not block account discovery or other accounts. Source metadata distinguishes native reads from API fallback.
