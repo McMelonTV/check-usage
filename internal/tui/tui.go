@@ -5,7 +5,6 @@ import (
 	"context"
 	"fmt"
 	"net/http"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -212,9 +211,7 @@ func NewModel(accountsPath string, client *http.Client) Model {
 			return nil, nil, storage.Settings{}, nil, err
 		}
 		accounts := append([]storage.Account(nil), store.Accounts...)
-		sort.SliceStable(accounts, func(i, j int) bool {
-			return strings.ToLower(accounts[i].Name) < strings.ToLower(accounts[j].Name)
-		})
+		usage.SortAccounts(accounts)
 		return rows, accounts, settings, resetPayloadCache(cache), nil
 	}
 	m.resetLoader = func(accountID string) (*codexapi.ResetCreditsPayload, error) {
@@ -242,9 +239,7 @@ func NewModel(accountsPath string, client *http.Client) Model {
 		return m
 	}
 	m.accounts = append([]storage.Account(nil), store.Accounts...)
-	sort.SliceStable(m.accounts, func(i, j int) bool {
-		return strings.ToLower(m.accounts[i].Name) < strings.ToLower(m.accounts[j].Name)
-	})
+	usage.SortAccounts(m.accounts)
 	m.rows, m.lastUpdated = usage.CachedRows(store.Accounts, cache, time.Now())
 	m.resetCache = resetPayloadCache(cache)
 	m.settings = settings
@@ -318,9 +313,7 @@ func (m *Model) applyLocalReload() {
 		return
 	}
 	accounts := append([]storage.Account(nil), store.Accounts...)
-	sort.SliceStable(accounts, func(i, j int) bool {
-		return strings.ToLower(accounts[i].Name) < strings.ToLower(accounts[j].Name)
-	})
+	usage.SortAccounts(accounts)
 	rows, newest := usage.CachedRows(store.Accounts, cache, time.Now())
 	m.accounts = accounts
 	m.rows = rows

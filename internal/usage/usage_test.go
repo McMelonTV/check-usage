@@ -263,3 +263,56 @@ func TestResetSubtitleTextFitShortensInsteadOfCuttingTheDate(t *testing.T) {
 		t.Errorf("missing slot should render empty, got %q", got)
 	}
 }
+
+func TestCachedRowsGroupsByProviderThenAccountName(t *testing.T) {
+	accounts := []storage.Account{
+		{ID: "claude-b", Name: "Claude B", Provider: providers.Claude},
+		{ID: "codex-team", Name: "Codex Team", Provider: providers.Codex},
+		{ID: "vercel", Name: "Vercel Token Pass", Provider: providers.Vercel},
+		{ID: "cursor", Name: "Cursor", Provider: providers.Cursor},
+		{ID: "claude-a", Name: "Claude A", Provider: providers.Claude},
+		{ID: "opencode", Name: "Personal", Provider: providers.OpenCodeGo},
+		{ID: "codex-plus", Name: "Codex Plus", Provider: providers.Codex},
+		{ID: "antigravity", Name: "Antigravity", Provider: providers.Antigravity},
+		{ID: "deepseek", Name: "DeepSeek", Provider: providers.DeepSeek},
+		{ID: "vercel-alias", Name: "Alpha", Provider: providers.VercelTokenPass},
+		{ID: "fireworks", Name: "Fireworks", Provider: providers.Fireworks},
+	}
+	rows, _ := CachedRows(accounts, nil, time.Now())
+	want := []string{
+		"Antigravity",
+		"Claude A", "Claude B",
+		"Codex Plus", "Codex Team",
+		"Cursor",
+		"DeepSeek",
+		"Fireworks",
+		"Personal",
+		"Alpha", "Vercel Token Pass",
+	}
+	if len(rows) != len(want) {
+		t.Fatalf("got %d rows, want %d", len(rows), len(want))
+	}
+	for i, name := range want {
+		if rows[i].Name != name {
+			t.Fatalf("row %d = %q (%s), want %q; rows = %#v", i, rows[i].Name, rows[i].Provider, name, rows)
+		}
+	}
+}
+
+func TestSortAccountsGroupsProviderAliasesAndOrdersAccounts(t *testing.T) {
+	accounts := []storage.Account{
+		{ID: "claude-b", Name: "Claude B", Provider: providers.Claude},
+		{ID: "codex-team", Name: "Codex Team", Provider: providers.Codex},
+		{ID: "vercel", Name: "Zulu", Provider: providers.Vercel},
+		{ID: "claude-a", Name: "alpha", Provider: providers.Claude},
+		{ID: "codex-plus", Name: "Codex Plus", Provider: providers.Codex},
+		{ID: "vercel-alias", Name: "Beta", Provider: providers.VercelTokenPass},
+	}
+	SortAccounts(accounts)
+	want := []string{"alpha", "Claude B", "Codex Plus", "Codex Team", "Beta", "Zulu"}
+	for i, name := range want {
+		if accounts[i].Name != name {
+			t.Fatalf("account %d = %q, want %q; accounts = %#v", i, accounts[i].Name, name, accounts)
+		}
+	}
+}
