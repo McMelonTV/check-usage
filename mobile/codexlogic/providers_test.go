@@ -62,6 +62,19 @@ func TestMobileFireworksIsAnAPIKeyProvider(t *testing.T) {
 	}
 }
 
+func TestMobileVercelTokenPassIsAnAPIKeyProvider(t *testing.T) {
+	fixtureClient(t, func(r *http.Request) (int, string) {
+		if r.URL.Path != "/v1/credits" || r.Header.Get("Authorization") != "Bearer fixture-key" {
+			t.Fatalf("unexpected request %s", r.URL.Path)
+		}
+		return 200, `{"token_pass":{"granted":"5","remaining":"4","resets_at":"2027-01-20T08:00:00Z","window":{"limit":"1","used":"0.25","resets_at":"2026-12-24T07:43:03Z"}}}`
+	})
+	result := decodeSnapshot(t, "vercel-token-pass", ProviderCredentials{APIKey: "fixture-key"})
+	if result.Usage.Plan != "Token Pass" || len(result.Usage.Metrics) != 2 || result.Usage.Metrics[0].Slot != "session" || result.Usage.Metrics[1].Slot != "monthly" {
+		t.Fatalf("bad vercel token pass: %+v", result)
+	}
+}
+
 func TestMobileDeepSeekReturnsBalanceWithoutNullMetrics(t *testing.T) {
 	fixtureClient(t, func(r *http.Request) (int, string) {
 		return 200, `{"is_available":true,"balance_infos":[{"currency":"USD","total_balance":"12.34"}]}`

@@ -47,6 +47,9 @@ func ProviderFor(id string) (ProviderDefinition, error) {
 	if !ok {
 		return ProviderDefinition{}, fmt.Errorf("unsupported provider %q", id)
 	}
+	if definition.ID == providers.VercelTokenPass {
+		definition.ID = providers.Vercel
+	}
 	return ProviderDefinition{ID: definition.ID, Name: definition.Name, Plan: definition.Plan, Credentials: definition.Credentials, ResetCredits: definition.SupportsResetCredits}, nil
 }
 
@@ -77,7 +80,7 @@ func emptyProviderMetrics(providerID string) []providers.Metric {
 		return []providers.Metric{{Kind: providers.Percentage, Slot: providers.SessionSlot, Label: "SESSION"}, {Kind: providers.Percentage, Slot: providers.WeeklySlot, Label: "WEEKLY"}, {Kind: providers.Percentage, Slot: providers.MonthlySlot, Label: "MONTHLY"}}
 	case providers.DeepSeek:
 		return nil
-	case providers.Fireworks:
+	case providers.Fireworks, providers.Vercel, providers.VercelTokenPass:
 		return []providers.Metric{{Kind: providers.Percentage, Slot: providers.SessionSlot, Label: "SESSION"}, {Kind: providers.Percentage, Slot: providers.MonthlySlot, Label: "MONTHLY"}}
 	case providers.Cursor:
 		return providers.CursorMetrics()

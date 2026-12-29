@@ -327,7 +327,8 @@ func runSmartServerAccountsAdd(config remoteserver.Config, args []string) (int, 
 		fmt.Println("  5) OpenCode Go (API key)")
 		fmt.Println("  6) DeepSeek    (API key)")
 		fmt.Println("  7) Fireworks Nexus (API key)")
-		choice, err := promptLine("Choose [1-7]", "")
+		fmt.Println("  8) Vercel Token Pass (API key)")
+		choice, err := promptLine("Choose [1-8]", "")
 		if err != nil || choice == "" {
 			return 0, true
 		}
@@ -395,6 +396,12 @@ func runSmartServerAccountsAdd(config remoteserver.Config, args []string) (int, 
 			return 0, true
 		case "7", "fireworks":
 			if err := addAPIKeyInteractive(config.AccountsFile, providers.Fireworks, "Fireworks Nexus"); err != nil {
+				fmt.Fprintln(os.Stderr, "error:", err)
+				return 1, true
+			}
+			return 0, true
+		case "8", "vercel", "vercel-token-pass":
+			if err := addAPIKeyInteractive(config.AccountsFile, providers.Vercel, "Vercel Token Pass"); err != nil {
 				fmt.Fprintln(os.Stderr, "error:", err)
 				return 1, true
 			}

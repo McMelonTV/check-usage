@@ -15,7 +15,10 @@ Run the server on your homelab alongside your signed-in AI CLIs and provider cre
 | **OpenCode Go** | API key | `server accounts add --provider opencode-go` |
 | **DeepSeek** | API key | `server accounts add --provider deepseek` |
 | **Fireworks Nexus** (Pro/Team) | API key | `server accounts add --provider fireworks` |
+| **Vercel Token Pass** (Hobby/Pro) | API key | `server accounts add --provider vercel` |
 | **Custom adapter** | Trusted admin JSON executable | `server accounts native --provider ID --source-file ...` |
+
+Vercel Token Pass (`--provider vercel` or `--provider vercel-token-pass`) reads the team's allowance from an AI Gateway API key. Use a standard AI Gateway key, not a Token Pass-scoped key (which `/v1/credits` refuses with HTTP 403). Token Pass shows the fixed 5-hour window and the monthly allowance; Token Pass Plus shows only the monthly allowance. The allowance is shared by the whole team.
 
 ## Install
 
@@ -80,7 +83,7 @@ The interactive wizard walks through everything in one pass and can be re-run an
 
 1. Initializes `~/.config/check-usage/server.json` if needed (all `server` commands auto-initialize on first run).
 2. Auto-detects installed `agy` and `codex` CLIs on `$PATH` and offers one-key registration.
-3. Lets you add **Claude**, **Cursor**, **OpenCode Go**, or **DeepSeek** from one menu (skips launching a local browser automatically over SSH/headless Linux, and prompts securely for API keys or reuses existing env vars).
+3. Lets you add **Claude**, **Cursor**, **OpenCode Go**, **DeepSeek**, **Fireworks Nexus**, or **Vercel Token Pass** from one menu (skips launching a local browser automatically over SSH/headless Linux, and prompts securely for API keys or reuses existing env vars).
 4. Optionally runs `tailscale serve --bg http://127.0.0.1:8787` and saves the resulting `https://<host>.<tailnet>.ts.net` URL in `server.json`.
 5. On Linux, optionally installs and starts the `systemd --user` service with your current `$PATH` so `agy`, `codex`, and shims (such as mise) work out of the box.
 6. Generates a QR code and one-paste pairing link for your first device.
@@ -129,6 +132,7 @@ All provider credentials and source configurations are managed locally on the se
 ./check-usage server accounts add --provider opencode-go   # Prompts securely or reads OPENCODE_API_KEY
 ./check-usage server accounts add --provider deepseek --api-key-env DEEPSEEK_API_KEY
 ./check-usage server accounts add --provider fireworks --api-key-env FIREWORKS_NEXUS_API_KEY
+./check-usage server accounts add --provider vercel --api-key-env AI_GATEWAY_API_KEY
 ./check-usage server accounts add --provider cursor --api-key-env CURSOR_API_KEY
 ./check-usage server accounts reauth <id-or-name>
 ```

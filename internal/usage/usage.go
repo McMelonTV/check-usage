@@ -308,7 +308,7 @@ func providerSupportsUsageSlot(providerID string, slot providers.MetricSlot) boo
 		return slot == providers.SessionSlot || slot == providers.WeeklySlot
 	case providers.OpenCodeGo:
 		return slot == providers.SessionSlot || slot == providers.WeeklySlot || slot == providers.MonthlySlot
-	case providers.Fireworks:
+	case providers.Fireworks, providers.Vercel, providers.VercelTokenPass:
 		return slot == providers.SessionSlot || slot == providers.MonthlySlot
 	case providers.Cursor:
 		return slot == providers.MonthlySlot
