@@ -52,6 +52,8 @@ func Rows(results []usageapi.UsageResult) ([]usage.Row, []storage.Account) {
 		}
 		rows = append(rows, row)
 	}
+	usage.SortRows(rows)
+	usage.SortAccounts(accounts)
 	return rows, accounts
 }
 func stringCount(value int) string { return fmt.Sprint(value) }

@@ -114,8 +114,50 @@ func CollectRows(accountsPath string, client *http.Client) ([]Row, error) {
 		}
 	}
 
-	sort.Slice(rows, func(i, j int) bool { return rows[i].SortName < rows[j].SortName })
+	SortRows(rows)
 	return rows, nil
+}
+
+// SortAccounts groups accounts by provider display name, then alphabetically by
+// account name. Provider names are compared case-insensitively so the order
+// matches the provider column shown in the dashboard.
+func SortAccounts(accounts []storage.Account) {
+	sort.SliceStable(accounts, func(i, j int) bool {
+		leftProvider := strings.ToLower(ProviderName(accounts[i].Provider))
+		rightProvider := strings.ToLower(ProviderName(accounts[j].Provider))
+		if leftProvider != rightProvider {
+			return leftProvider < rightProvider
+		}
+		return strings.ToLower(accounts[i].Name) < strings.ToLower(accounts[j].Name)
+	})
+}
+
+// SortRows groups rows by provider display name, then alphabetically by account
+// name. Provider aliases resolve to the same display name, keeping their
+// accounts in one group.
+func SortRows(rows []Row) {
+	sort.SliceStable(rows, func(i, j int) bool {
+		leftProvider := rowProviderSortName(rows[i])
+		rightProvider := rowProviderSortName(rows[j])
+		if leftProvider != rightProvider {
+			return leftProvider < rightProvider
+		}
+		return rowAccountSortName(rows[i]) < rowAccountSortName(rows[j])
+	})
+}
+
+func rowProviderSortName(row Row) string {
+	if row.ProviderID != "" {
+		return strings.ToLower(ProviderName(row.ProviderID))
+	}
+	return strings.ToLower(row.Provider)
+}
+
+func rowAccountSortName(row Row) string {
+	if row.SortName != "" {
+		return row.SortName
+	}
+	return strings.ToLower(row.Name)
 }
 
 func BaseRow(account storage.Account) Row {
@@ -160,7 +202,7 @@ func CachedRows(accounts []storage.Account, cache map[string]storage.CacheEntry,
 		}
 		rows = append(rows, row)
 	}
-	sort.Slice(rows, func(i, j int) bool { return rows[i].SortName < rows[j].SortName })
+	SortRows(rows)
 	return rows, newest
 }
 

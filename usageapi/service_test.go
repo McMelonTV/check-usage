@@ -728,3 +728,26 @@ func TestNonClaudeRateLimitBackoffHonorsRetryAfter(t *testing.T) {
 		t.Fatalf("failed to resume after 429 backoff: calls=%d results=%#v err=%v", calls, results, err)
 	}
 }
+
+func TestListAccountsGroupsByProviderThenAccountName(t *testing.T) {
+	service := testService(t, nil)
+	if err := service.saveAccounts(&accountsStore{Accounts: []storedAccount{
+		{ID: "claude-b", Name: "Claude B", Provider: providerClaude, AuthData: authData{Type: "native_cli"}},
+		{ID: "codex-team", Name: "Codex Team", Provider: providerCodex, AuthData: authData{Type: "native_cli"}},
+		{ID: "claude-a", Name: "Claude A", Provider: providerClaude, AuthData: authData{Type: "native_cli"}},
+		{ID: "codex-plus", Name: "Codex Plus", Provider: providerCodex, AuthData: authData{Type: "native_cli"}},
+		{ID: "antigravity", Name: "Antigravity", Provider: providers.Antigravity, AuthData: authData{Type: "native_cli"}},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	accounts, err := service.ListAccounts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"Antigravity", "Claude A", "Claude B", "Codex Plus", "Codex Team"}
+	for i, name := range want {
+		if accounts[i].Name != name {
+			t.Fatalf("account %d = %q, want %q; accounts = %#v", i, accounts[i].Name, name, accounts)
+		}
+	}
+}

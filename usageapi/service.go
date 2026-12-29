@@ -21,6 +21,7 @@ import (
 	"github.com/McMelonTV/check-usage/internal/providers/claudeapi"
 	"github.com/McMelonTV/check-usage/internal/providers/codexapi"
 	"github.com/McMelonTV/check-usage/internal/providers/cursorapi"
+	"github.com/McMelonTV/check-usage/internal/usage"
 )
 
 // Config controls persistence, networking, and time for an embedded Service.
@@ -108,7 +109,7 @@ func (service *Service) minRefreshFor(provider string) time.Duration {
 	return service.minRefresh
 }
 
-// ListAccounts returns public account metadata sorted by display name.
+// ListAccounts returns public account metadata grouped by provider, then sorted by display name.
 func (service *Service) ListAccounts() ([]Account, error) {
 	unlock, err := service.lockAccounts()
 	if err != nil {
@@ -123,7 +124,14 @@ func (service *Service) ListAccounts() ([]Account, error) {
 	for index := range store.Accounts {
 		accounts[index] = store.Accounts[index].public()
 	}
-	sort.Slice(accounts, func(i, j int) bool { return strings.ToLower(accounts[i].Name) < strings.ToLower(accounts[j].Name) })
+	sort.SliceStable(accounts, func(i, j int) bool {
+		leftProvider := strings.ToLower(usage.ProviderName(accounts[i].Provider))
+		rightProvider := strings.ToLower(usage.ProviderName(accounts[j].Provider))
+		if leftProvider != rightProvider {
+			return leftProvider < rightProvider
+		}
+		return strings.ToLower(accounts[i].Name) < strings.ToLower(accounts[j].Name)
+	})
 	return accounts, nil
 }
 
