@@ -22,6 +22,9 @@ const (
 	Cursor      = "cursor"
 	Antigravity = "antigravity"
 	Fireworks   = "fireworks"
+	Vercel      = "vercel"
+	// VercelTokenPass is accepted as a longer alias for the Vercel provider.
+	VercelTokenPass = "vercel-token-pass"
 )
 
 type CredentialMode string
@@ -48,6 +51,7 @@ var definitions = []Definition{
 	{ID: OpenCodeGo, Name: "OpenCode", Plan: "Go", Credentials: APIKey},
 	{ID: DeepSeek, Name: "DeepSeek", Credentials: APIKey},
 	{ID: Fireworks, Name: "Fireworks Nexus", Credentials: APIKey},
+	{ID: Vercel, Name: "Vercel Token Pass", Credentials: APIKey},
 	{ID: Cursor, Name: "Cursor", Credentials: APIKey},
 	{ID: Antigravity, Name: "Antigravity", Credentials: Native},
 }
@@ -115,8 +119,15 @@ func Definitions() []Definition {
 }
 
 func Get(id string) (Definition, bool) {
+	canonical := id
+	if id == VercelTokenPass {
+		canonical = Vercel
+	}
 	for _, definition := range definitions {
-		if definition.ID == id {
+		if definition.ID == canonical {
+			if id != canonical {
+				definition.ID = id
+			}
 			return definition, true
 		}
 	}
@@ -137,6 +148,8 @@ func FetchAPIKeyUsage(ctx context.Context, client *http.Client, providerID, key,
 		return fetchDeepSeek(ctx, client, key, userAgent)
 	case Fireworks:
 		return fetchFireworksNexus(ctx, client, key, userAgent)
+	case Vercel, VercelTokenPass:
+		return fetchVercelTokenPass(ctx, client, key, userAgent)
 	default:
 		return Usage{}, fmt.Errorf("provider %q does not support API-key usage", providerID)
 	}

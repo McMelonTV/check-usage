@@ -224,6 +224,21 @@ func TestFireworksSupportsSessionAndMonthlySlots(t *testing.T) {
 	}
 }
 
+func TestVercelTokenPassSupportsSessionAndMonthlySlots(t *testing.T) {
+	row := BaseRow(storage.Account{Provider: providers.VercelTokenPass})
+	if len(row.Metrics) != 2 || row.Metrics[0].Slot != providers.SessionSlot || row.Metrics[1].Slot != providers.MonthlySlot {
+		t.Fatalf("metrics = %#v", row.Metrics)
+	}
+	for _, id := range []string{providers.Vercel, providers.VercelTokenPass} {
+		if !providerSupportsUsageSlot(id, providers.SessionSlot) || !providerSupportsUsageSlot(id, providers.MonthlySlot) {
+			t.Fatalf("%s should support session and monthly slots", id)
+		}
+		if providerSupportsUsageSlot(id, providers.WeeklySlot) {
+			t.Fatalf("%s should not support weekly slot", id)
+		}
+	}
+}
+
 func TestResetSubtitleTextFitShortensInsteadOfCuttingTheDate(t *testing.T) {
 	now := time.Date(2026, 12, 9, 2, 0, 0, 0, time.UTC)
 	resetAt := time.Date(2026, 12, 16, 5, 17, 0, 0, time.UTC).Unix()

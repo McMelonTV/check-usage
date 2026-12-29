@@ -63,7 +63,7 @@ class SharedUsageProvider(
     override val descriptor = ProviderDescriptor(ProviderId(id), name, true,
         when (id) {
             "deepseek" -> emptySet()
-            "fireworks" -> setOf(UsageMetricKind.SHORT_WINDOW, UsageMetricKind.MONTHLY_WINDOW)
+            "fireworks", "vercel", "vercel-token-pass" -> setOf(UsageMetricKind.SHORT_WINDOW, UsageMetricKind.MONTHLY_WINDOW)
             else -> setOf(UsageMetricKind.SHORT_WINDOW, UsageMetricKind.LONG_WINDOW, UsageMetricKind.MONTHLY_WINDOW)
         })
     override val authenticator: ProviderAuthenticator get() = this

@@ -3,6 +3,7 @@ package providers
 import (
 	"encoding/json"
 	"io"
+	"math"
 	"net/http"
 	"strings"
 	"testing"
@@ -190,6 +191,106 @@ func TestFetchFireworksNexusRequiresUserEmail(t *testing.T) {
 	})}
 	if _, err := FetchAPIKeyUsage(t.Context(), client, Fireworks, "key", "test"); err == nil {
 		t.Fatal("service-account key without an email was accepted")
+	}
+}
+
+func TestVercelTokenPassDefinition(t *testing.T) {
+	for _, id := range []string{Vercel, VercelTokenPass} {
+		definition, ok := Get(id)
+		if !ok || definition.ID != id || definition.Name != "Vercel Token Pass" || definition.Credentials != APIKey {
+			t.Fatalf("definition(%q) = %#v", id, definition)
+		}
+	}
+}
+
+func TestFetchVercelTokenPassUsage(t *testing.T) {
+	client := &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		if request.URL.String() != vercelCreditsURL || request.Header.Get("Authorization") != "Bearer key" {
+			t.Fatalf("unexpected request %s authorization=%q", request.URL, request.Header.Get("Authorization"))
+		}
+		return response(http.StatusOK, `{"balance":"95.50","token_pass":{"granted":"5","remaining":"3.1671889102","resets_at":"2027-01-20T08:00:00.000Z","window":{"limit":"1","used":"0.25","started_at":"2026-12-24T02:43:03.980Z","resets_at":"2026-12-24T07:43:03.980Z"}},"total_used":"0.5"}`), nil
+	})}
+	usage, err := FetchAPIKeyUsage(t.Context(), client, VercelTokenPass, "key", "test")
+	if err != nil || usage.Plan != "Token Pass" || len(usage.Metrics) != 2 {
+		t.Fatalf("usage = %#v, error = %v", usage, err)
+	}
+	session, monthly := usage.Metrics[0], usage.Metrics[1]
+	if session.Slot != SessionSlot || session.Used == nil || *session.Used != 25 || session.ResetAt == nil || *session.ResetAt != time.Date(2026, 12, 24, 7, 43, 3, 0, time.UTC).Unix() {
+		t.Fatalf("session = %#v", session)
+	}
+	wantMonthly := (5.0 - 3.1671889102) / 5.0 * 100
+	if monthly.Slot != MonthlySlot || monthly.Used == nil || math.Abs(*monthly.Used-wantMonthly) > 1e-9 || monthly.ResetAt == nil || *monthly.ResetAt != time.Date(2027, 1, 20, 8, 0, 0, 0, time.UTC).Unix() {
+		t.Fatalf("monthly = %#v, want %v", monthly, wantMonthly)
+	}
+}
+
+func TestFetchVercelTokenPassPlusSkipsSessionWindow(t *testing.T) {
+	client := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return response(http.StatusOK, `{"token_pass":{"granted":"20","remaining":"5","resets_at":"2027-01-23T08:00:00Z","window":null}}`), nil
+	})}
+	usage, err := FetchAPIKeyUsage(t.Context(), client, Vercel, "key", "test")
+	if err != nil || usage.Plan != "Token Pass Plus" || len(usage.Metrics) != 1 {
+		t.Fatalf("usage = %#v, error = %v", usage, err)
+	}
+	monthly := usage.Metrics[0]
+	if monthly.Slot != MonthlySlot || monthly.Used == nil || *monthly.Used != 75 {
+		t.Fatalf("monthly = %#v", monthly)
+	}
+}
+
+func TestFetchVercelTokenPassDerivesGrantWhenAbsent(t *testing.T) {
+	client := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return response(http.StatusOK, `{"balance":"95.50","token_pass":{"remaining":"12.34","resets_at":"2026-12-01T00:00:00.000Z","window":{"limit":"4.00","used":"1.25","started_at":"2026-11-15T12:00:00.000Z","resets_at":"2026-11-15T17:00:00.000Z"}},"total_used":"4.50"}`), nil
+	})}
+	usage, err := FetchAPIKeyUsage(t.Context(), client, VercelTokenPass, "key", "test")
+	if err != nil || usage.Plan != "Token Pass" || len(usage.Metrics) != 2 {
+		t.Fatalf("usage = %#v, error = %v", usage, err)
+	}
+	if session := usage.Metrics[0]; session.Used == nil || *session.Used != 31.25 {
+		t.Fatalf("session = %#v", session)
+	}
+	wantMonthly := (20.0 - 12.34) / 20.0 * 100
+	if monthly := usage.Metrics[1]; monthly.Used == nil || math.Abs(*monthly.Used-wantMonthly) > 1e-9 {
+		t.Fatalf("monthly = %#v, want %v", monthly, wantMonthly)
+	}
+}
+
+func TestFetchVercelTokenPassRequiresActivePass(t *testing.T) {
+	client := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return response(http.StatusOK, `{"balance":"95.50","token_pass":null}`), nil
+	})}
+	if _, err := FetchAPIKeyUsage(t.Context(), client, VercelTokenPass, "key", "test"); err == nil {
+		t.Fatal("account without Token Pass was accepted")
+	}
+}
+
+func TestFetchVercelTokenPassRejectsScopedKey(t *testing.T) {
+	client := &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		if request.URL.Path != "/v1/credits" {
+			t.Fatalf("unexpected request %s", request.URL)
+		}
+		return response(http.StatusForbidden, `{"error":"token pass scoped key cannot read credits"}`), nil
+	})}
+	_, err := FetchAPIKeyUsage(t.Context(), client, VercelTokenPass, "key", "test")
+	if !IsCredentialError(err) {
+		t.Fatalf("error = %v", err)
+	}
+}
+
+func TestFetchVercelTokenPassRejectsMalformedValues(t *testing.T) {
+	for _, body := range []string{
+		`{"token_pass":{"granted":"5","remaining":"nope","window":null}}`,
+		`{"token_pass":{"granted":"0","remaining":"0","window":null}}`,
+		`{"token_pass":{"granted":"5","remaining":"4","window":{"limit":"0","used":"0"}}}`,
+		`{"token_pass":{"granted":"5","remaining":"4","window":{"limit":"1","used":"nope"}}}`,
+		`{"token_pass":{"granted":"5","remaining":"4","window":null,"resets_at":"not-a-time"}}`,
+	} {
+		client := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return response(http.StatusOK, body), nil
+		})}
+		if _, err := FetchAPIKeyUsage(t.Context(), client, VercelTokenPass, "key", "test"); err == nil {
+			t.Fatalf("malformed response was accepted: %s", body)
+		}
 	}
 }
 

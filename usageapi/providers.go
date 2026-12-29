@@ -36,6 +36,9 @@ var providerDefinitions = func() map[string]providerDefinition {
 	for _, definition := range providers.Definitions() {
 		result[definition.ID] = providerDefinition{ID: definition.ID, Name: definition.Name, Plan: definition.Plan, Credentials: definition.Credentials, ResetCredits: definition.SupportsResetCredits}
 	}
+	if definition, ok := result[providers.Vercel]; ok {
+		result[providers.VercelTokenPass] = definition
+	}
 	return result
 }()
 

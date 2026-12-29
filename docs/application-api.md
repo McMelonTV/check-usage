@@ -44,7 +44,7 @@ Read-only is the default. The explicit `write` capability permits only shared ac
 Each `UsageResult` contains:
 
 - `account`: public identity and plan metadata.
-- `metrics`: percentage or text metrics, each with `kind`, `slot`, and `label`; optional `scope`, `used_percent`, `reset_at`, and `text`.
+- `metrics`: percentage or text metrics, each with `kind`, `slot`, and `label`; optional `scope`, `used_percent`, `reset_at`, and `text`. Vercel Token Pass reports the 5-hour `session` window (when the plan has one) and the `monthly` allowance as percentages; the monthly metric falls back to a text balance if the API omits the grant.
 - `snapshot`: optional usage windows and banked-reset summary.
 - `fetched_at_epoch_millis`: time of the last successful measurement, when known.
 - `retry_at_epoch_millis`: earliest next refresh, when set.
@@ -100,7 +100,7 @@ The local interface exposes `rpc.discover`, account list/rename/removal, usage, 
 
 | Local-only method | Params | Result |
 | --- | --- | --- |
-| `accounts.api_key.save` | `{"account":"optional id/name","provider":"opencode-go/deepseek/fireworks/cursor","api_key":"...","name":"optional"}` | Public account mutation |
+| `accounts.api_key.save` | `{"account":"optional id/name","provider":"opencode-go/deepseek/fireworks/vercel/cursor","api_key":"...","name":"optional"}` | Public account mutation |
 | `auth.device.begin` | `{"provider":"codex"}` | Session ID, user code, verification URL and polling interval |
 | `auth.device.poll` | `{"provider":"codex","session_id":"...","user_code":"...","name":"optional"}` | `pending`, or `complete` with persisted public account |
 | `auth.oauth.begin` | `{"provider":"claude"}` | Session ID and authorization URL |
