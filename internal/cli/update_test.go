@@ -597,3 +597,99 @@ func TestVersionCommandsAndComparison(t *testing.T) {
 		t.Fatalf("cu --version exited with %d", code)
 	}
 }
+
+func TestPerformSelfUpdateFallsBackToWebReleaseWhenGitHubAPIRateLimited(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix symlink test")
+	}
+	newBinary := []byte("#!/bin/sh\necho web-fallback\n")
+	archive := buildTestTarGz(t, map[string][]byte{"check-usage": newBinary}, map[string]string{"cu": "check-usage"})
+	assetName := "check-usage-linux-amd64.tar.gz"
+	sumsContent := sha256Hex(archive) + "  " + assetName + "\n"
+
+	var server *httptest.Server
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/McMelonTV/check-usage/releases/latest":
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"message":"API rate limit exceeded"}`))
+		case "/McMelonTV/check-usage/releases/latest":
+			if r.Header.Get("Authorization") != "" {
+				t.Errorf("web fallback leaked Authorization header")
+			}
+			http.Redirect(w, r, server.URL+"/McMelonTV/check-usage/releases/tag/v4", http.StatusFound)
+		case "/McMelonTV/check-usage/releases/download/v4/" + assetName:
+			_, _ = w.Write(archive)
+		case "/McMelonTV/check-usage/releases/download/v4/" + cliChecksumsAssetName:
+			_, _ = w.Write([]byte(sumsContent))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	dir := t.TempDir()
+	exePath := filepath.Join(dir, "check-usage")
+	if err := os.WriteFile(exePath, []byte("old-binary"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	res, err := performSelfUpdate(context.Background(), updateOptions{
+		APIBaseURL:        server.URL,
+		AllowInsecureHTTP: true,
+		GOOS:              "linux",
+		GOARCH:            "amd64",
+		CurrentVersion:    "v3",
+		ExecutablePath:    exePath,
+		HTTPClient:        server.Client(),
+		NoRestart:         true,
+	})
+	if err != nil {
+		t.Fatalf("performSelfUpdate() error = %v", err)
+	}
+	if res.TargetVersion != "v4" || res.ReleaseURL != server.URL+"/McMelonTV/check-usage/releases/tag/v4" {
+		t.Fatalf("unexpected fallback result: %#v", res)
+	}
+	got, err := os.ReadFile(exePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, newBinary) {
+		t.Fatalf("updated binary = %q, want %q", got, newBinary)
+	}
+}
+
+func TestPerformSelfUpdateWebFallbackSupportsExplicitVersion(t *testing.T) {
+	const assetName = "check-usage-linux-amd64.tar.gz"
+	var server *httptest.Server
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/McMelonTV/check-usage/releases/tags/v4.1.0":
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"message":"API rate limit exceeded"}`))
+		case "/McMelonTV/check-usage/releases/download/v4.1.0/" + assetName:
+			_, _ = w.Write(buildTestTarGz(t, map[string][]byte{"check-usage": []byte("new")}, nil))
+		case "/McMelonTV/check-usage/releases/download/v4.1.0/" + cliChecksumsAssetName:
+			_, _ = w.Write([]byte(strings.Repeat("0", 64) + "  " + assetName + "\n"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	res, err := performSelfUpdate(context.Background(), updateOptions{
+		APIBaseURL:        server.URL,
+		AllowInsecureHTTP: true,
+		TargetVersion:     "v4.1.0",
+		GOOS:              "linux",
+		GOARCH:            "amd64",
+		CurrentVersion:    "v4.0.0",
+		CheckOnly:         true,
+		HTTPClient:        server.Client(),
+	})
+	if err != nil {
+		t.Fatalf("performSelfUpdate() error = %v", err)
+	}
+	if !res.UpdateAvailable || res.AlreadyUpToDate || res.TargetVersion != "v4.1.0" || res.ReleaseURL != server.URL+"/McMelonTV/check-usage/releases/tag/v4.1.0" {
+		t.Fatalf("unexpected fallback check result: %#v", res)
+	}
+}

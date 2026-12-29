@@ -47,6 +47,7 @@ type githubReleaseAsset struct {
 type updateOptions struct {
 	Repo              string
 	APIBaseURL        string
+	WebBaseURL        string
 	TargetVersion     string
 	CheckOnly         bool
 	Force             bool
@@ -198,7 +199,7 @@ func performSelfUpdate(ctx context.Context, opts updateOptions) (updateResult, e
 		return updateResult{}, err
 	}
 
-	release, err := fetchGitHubRelease(ctx, opts)
+	release, err := fetchGitHubRelease(ctx, opts, assetName)
 	if err != nil {
 		return updateResult{}, err
 	}
@@ -356,7 +357,7 @@ func releaseAssetName(goos, goarch string) (string, error) {
 	return fmt.Sprintf("check-usage-%s-%s.tar.gz", osPart, goarch), nil
 }
 
-func fetchGitHubRelease(ctx context.Context, opts updateOptions) (githubRelease, error) {
+func fetchGitHubRelease(ctx context.Context, opts updateOptions, assetName string) (githubRelease, error) {
 	base := strings.TrimRight(opts.APIBaseURL, "/")
 	var endpoint string
 	if opts.TargetVersion != "" {
@@ -367,13 +368,120 @@ func fetchGitHubRelease(ctx context.Context, opts updateOptions) (githubRelease,
 
 	body, err := downloadBytes(ctx, opts.HTTPClient, endpoint, true, opts.AuthToken, opts.AllowInsecureHTTP, maxUpdateMetadataBytes)
 	if err != nil {
-		return githubRelease{}, fmt.Errorf("fetch release metadata: %w", err)
+		if !shouldFallbackReleaseMetadata(err) {
+			return githubRelease{}, fmt.Errorf("fetch release metadata: %w", err)
+		}
+		release, fallbackErr := fetchGitHubReleaseFromWeb(ctx, opts, assetName)
+		if fallbackErr == nil {
+			return release, nil
+		}
+		return githubRelease{}, fmt.Errorf("fetch release metadata: %w (web fallback failed: %v)", err, fallbackErr)
 	}
 	var release githubRelease
 	if err := json.Unmarshal(body, &release); err != nil {
 		return githubRelease{}, fmt.Errorf("decode release metadata: %w", err)
 	}
 	return release, nil
+}
+
+// fetchGitHubReleaseFromWeb avoids the unauthenticated GitHub API rate limit by
+// resolving the latest tag from github.com's release redirect and using its
+// deterministic download URLs. Checksums still come from the published sums
+// asset, so release verification is unchanged.
+func fetchGitHubReleaseFromWeb(ctx context.Context, opts updateOptions, assetName string) (githubRelease, error) {
+	webBase := strings.TrimRight(opts.WebBaseURL, "/")
+	if webBase == "" {
+		apiBase := strings.TrimRight(opts.APIBaseURL, "/")
+		if apiBase == defaultGitHubAPIBaseURL {
+			webBase = "https://github.com"
+		} else {
+			webBase = apiBase
+		}
+	}
+	tag := strings.TrimSpace(opts.TargetVersion)
+	if tag == "" {
+		var err error
+		tag, err = latestReleaseTagFromWeb(ctx, opts, webBase)
+		if err != nil {
+			return githubRelease{}, err
+		}
+	}
+	repoBase := fmt.Sprintf("%s/%s", webBase, opts.Repo)
+	downloadBase := fmt.Sprintf("%s/releases/download/%s", repoBase, url.PathEscape(tag))
+	return githubRelease{
+		TagName: tag,
+		HTMLURL: fmt.Sprintf("%s/releases/tag/%s", repoBase, url.PathEscape(tag)),
+		Assets: []githubReleaseAsset{
+			{Name: assetName, BrowserDownloadURL: downloadBase + "/" + url.PathEscape(assetName)},
+			{Name: cliChecksumsAssetName, BrowserDownloadURL: downloadBase + "/" + url.PathEscape(cliChecksumsAssetName)},
+		},
+	}, nil
+}
+
+func latestReleaseTagFromWeb(ctx context.Context, opts updateOptions, webBase string) (string, error) {
+	endpoint := fmt.Sprintf("%s/%s/releases/latest", webBase, opts.Repo)
+	parsed, err := url.Parse(endpoint)
+	if err != nil {
+		return "", err
+	}
+	if parsed.Scheme != "https" && !(opts.AllowInsecureHTTP && parsed.Scheme == "http") {
+		return "", fmt.Errorf("refusing non-HTTPS download URL: %s", endpoint)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("User-Agent", "check-usage/"+CurrentVersion())
+	req.Header.Set("Accept", "text/html")
+	client := *opts.HTTPClient
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 300 || resp.StatusCode >= 400 {
+		return "", httpStatusError{statusCode: resp.StatusCode, host: parsed.Host, body: responseSnippet(resp.Body)}
+	}
+	location := strings.TrimSpace(resp.Header.Get("Location"))
+	if location == "" {
+		return "", fmt.Errorf("HTTP %d from %s did not redirect to a release", resp.StatusCode, parsed.Host)
+	}
+	resolved, err := parsed.Parse(location)
+	if err != nil {
+		return "", fmt.Errorf("parse release redirect: %w", err)
+	}
+	const releaseTagMarker = "/releases/tag/"
+	index := strings.LastIndex(resolved.Path, releaseTagMarker)
+	if index < 0 {
+		return "", fmt.Errorf("release redirect did not point to a tag: %s", location)
+	}
+	tag, err := url.PathUnescape(strings.Trim(resolved.Path[index+len(releaseTagMarker):], "/"))
+	if err != nil || tag == "" {
+		return "", fmt.Errorf("release redirect contained an invalid tag: %s", location)
+	}
+	return tag, nil
+}
+
+func shouldFallbackReleaseMetadata(err error) bool {
+	var statusErr httpStatusError
+	if !errors.As(err, &statusErr) {
+		return false
+	}
+	return statusErr.statusCode == http.StatusForbidden || statusErr.statusCode == http.StatusTooManyRequests || statusErr.statusCode >= 500
+}
+
+type httpStatusError struct {
+	statusCode int
+	host       string
+	body       string
+}
+
+func (err httpStatusError) Error() string {
+	if err.body != "" {
+		return fmt.Sprintf("HTTP %d from %s: %s", err.statusCode, err.host, err.body)
+	}
+	return fmt.Sprintf("HTTP %d from %s", err.statusCode, err.host)
 }
 
 func findReleaseAsset(assets []githubReleaseAsset, name string) (githubReleaseAsset, bool) {
@@ -475,12 +583,7 @@ func downloadBytes(ctx context.Context, client *http.Client, rawURL string, gith
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		msg := strings.TrimSpace(string(snippet))
-		if msg != "" {
-			return nil, fmt.Errorf("HTTP %d from %s: %s", resp.StatusCode, parsed.Host, msg)
-		}
-		return nil, fmt.Errorf("HTTP %d from %s", resp.StatusCode, parsed.Host)
+		return nil, httpStatusError{statusCode: resp.StatusCode, host: parsed.Host, body: responseSnippet(resp.Body)}
 	}
 
 	limited := io.LimitReader(resp.Body, limit+1)
@@ -492,6 +595,11 @@ func downloadBytes(ctx context.Context, client *http.Client, rawURL string, gith
 		return nil, fmt.Errorf("response from %s exceeded size limit (%d bytes)", parsed.Host, limit)
 	}
 	return data, nil
+}
+
+func responseSnippet(body io.Reader) string {
+	snippet, _ := io.ReadAll(io.LimitReader(body, 512))
+	return strings.TrimSpace(string(snippet))
 }
 
 func extractBinaryFromTarGz(archive []byte, binaryName string) ([]byte, error) {
