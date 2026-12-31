@@ -32,6 +32,10 @@ type Settings struct {
 	ColorTheme         string `json:"color_theme"`
 	AutoRefreshSeconds int    `json:"auto_refresh_seconds"`
 	CompactMode        bool   `json:"compact_mode"`
+	UsageLayout        string `json:"usage_layout"`
+	// Lab settings opt in to experimental features.
+	LabTiles bool `json:"lab_tiles"`
+	LabCards bool `json:"lab_cards"`
 }
 
 // DeviceAuthSession contains the values an app displays after beginning login.

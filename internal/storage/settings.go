@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 )
 
 func settingsPath(accountsPath string) string {
@@ -67,6 +68,29 @@ func normalizeSettings(settings *Settings) {
 	if !validAutoRefreshInterval(settings.AutoRefreshSeconds) {
 		settings.AutoRefreshSeconds = 60
 	}
+	if !slices.Contains(settings.AvailableLayouts(), settings.UsageLayout) {
+		settings.UsageLayout = LayoutList
+	}
+}
+
+// Usage tab layouts: one row per account, or accounts arranged in a grid. The
+// grids are lab features.
+const (
+	LayoutList  = "list"
+	LayoutTiles = "tiles"
+	LayoutCards = "cards"
+)
+
+// AvailableLayouts are the list and the lab layouts that are turned on.
+func (settings Settings) AvailableLayouts() []string {
+	layouts := []string{LayoutList}
+	if settings.LabTiles {
+		layouts = append(layouts, LayoutTiles)
+	}
+	if settings.LabCards {
+		layouts = append(layouts, LayoutCards)
+	}
+	return layouts
 }
 
 var BarOrders = []string{

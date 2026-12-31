@@ -59,7 +59,7 @@ func TestRPCSettingsRoundTrip(t *testing.T) {
 		Params: json.RawMessage(`{
 			"usage_display":"remaining","bar_fill":"right","bar_order":"percent_bar_reset",
 			"show_bar":false,"show_percent":true,"show_reset":false,
-			"color_theme":"colorblind","auto_refresh_seconds":300,"compact_mode":true
+			"color_theme":"colorblind","auto_refresh_seconds":300,"compact_mode":true,"usage_layout":"cards","lab_cards":true
 		}`),
 	})
 	if response.Error != nil {
@@ -69,7 +69,7 @@ func TestRPCSettingsRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if settings.UsageDisplay != "remaining" || settings.AutoRefreshSeconds != 300 || !settings.CompactMode {
+	if settings.UsageDisplay != "remaining" || settings.AutoRefreshSeconds != 300 || !settings.CompactMode || settings.UsageLayout != "cards" || !settings.LabCards || settings.LabTiles {
 		t.Fatalf("settings did not round-trip: %#v", settings)
 	}
 	if settings.BarOrder != "percent_bar_reset" || settings.ShowBar == nil || *settings.ShowBar || settings.ShowPercent == nil || !*settings.ShowPercent {

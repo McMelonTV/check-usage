@@ -51,7 +51,7 @@ func defaultSettings() Settings {
 	return Settings{
 		UsageDisplay: "used", BarFill: "left", BarOrder: "bar_percent_reset",
 		ShowBar: &showBar, ShowPercent: &showPercent, ShowReset: &showReset,
-		ColorTheme: "default", AutoRefreshSeconds: 60,
+		ColorTheme: "default", AutoRefreshSeconds: 60, UsageLayout: "list",
 	}
 }
 
@@ -198,5 +198,8 @@ func normalizeSettings(settings *Settings) {
 	}
 	if !validRefresh {
 		settings.AutoRefreshSeconds = 60
+	}
+	if !(settings.UsageLayout == "tiles" && settings.LabTiles) && !(settings.UsageLayout == "cards" && settings.LabCards) {
+		settings.UsageLayout = "list"
 	}
 }
