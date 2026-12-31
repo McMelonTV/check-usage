@@ -57,7 +57,7 @@ func emptyAccountsStore() *AccountStore {
 
 func DefaultSettings() Settings {
 	showBar, showPercent, showReset := true, true, true
-	return Settings{UsageDisplay: "used", BarFill: "left", BarOrder: "bar_percent_reset", ShowBar: &showBar, ShowPercent: &showPercent, ShowReset: &showReset, ColorTheme: "default", AutoRefreshSeconds: 60, CompactMode: false}
+	return Settings{UsageDisplay: "used", BarFill: "left", BarOrder: "bar_percent_reset", ShowBar: &showBar, ShowPercent: &showPercent, ShowReset: &showReset, ColorTheme: "default", AutoRefreshSeconds: 60, CompactMode: false, UsageLayout: LayoutList}
 }
 
 func SaveAccounts(path string, store *AccountStore) error {

@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -29,7 +30,9 @@ const (
 	tuiMinWidth     = 102
 	tuiMinHeight    = 12
 	tuiMinListLen   = 1
-	tuiSettingsRows = 9
+	tuiSettingsRows = 11
+	tuiFooterHeight = 2
+	tuiLabStart     = 9 // The first setting of the lab category.
 )
 
 type tuiTab int
@@ -130,6 +133,7 @@ type Model struct {
 	tabCursors     [tuiTabCount]int
 	creditCursor   int
 	settingsCursor int
+	gridScroll     int
 
 	width         int
 	height        int
@@ -597,6 +601,16 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 func (m Model) updateActiveTab(key string) (tea.Model, tea.Cmd) {
 	switch m.tab {
 	case usageTab:
+		if layouts := m.settings.AvailableLayouts(); key == "v" && len(layouts) > 1 {
+			m.settings.UsageLayout = layouts[(slices.Index(layouts, m.settings.UsageLayout)+1)%len(layouts)]
+			m.gridScroll, m.removeArmed, m.notice = 0, "", ""
+			return m, saveSettingsCmd(m.accountsPath, m.settings)
+		}
+		if grid, ok := m.usageGrid(); ok {
+			// Accounts are selected and managed in the list only.
+			m.gridScroll = grid.scrollBy(key)
+			return m, nil
+		}
 		before := m.cursor
 		m.cursor = moveCursor(m.cursor, len(m.rows), key)
 		if before != m.cursor {
@@ -670,7 +684,7 @@ func (m Model) updateActiveTab(key string) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		if key == "down" || key == "j" {
-			m.settingsCursor = min(8, m.settingsCursor+1)
+			m.settingsCursor = min(tuiSettingsRows-1, m.settingsCursor+1)
 			return m, nil
 		}
 		if key == "left" || key == "right" || key == "[" || key == "]" || key == "enter" || key == " " {
@@ -704,8 +718,15 @@ func (m Model) updateActiveTab(key string) (tea.Model, tea.Cmd) {
 			case 7:
 				m.settings.AutoRefreshSeconds = nextRefreshInterval(m.settings.AutoRefreshSeconds, direction)
 				m.timerVersion++
-			default:
+			case 8:
 				m.settings.CompactMode = !m.settings.CompactMode
+			case 9:
+				m.settings.LabTiles = !m.settings.LabTiles
+			default:
+				m.settings.LabCards = !m.settings.LabCards
+			}
+			if !slices.Contains(m.settings.AvailableLayouts(), m.settings.UsageLayout) {
+				m.settings.UsageLayout = storage.LayoutList
 			}
 			if m.settingsCursor == 7 {
 				return m, tea.Batch(saveSettingsCmd(m.accountsPath, m.settings), m.scheduleAutoRefresh())
@@ -1116,6 +1137,9 @@ func (m Model) updateMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		if len(m.rows) == 0 && msg.Y >= 5 {
 			return m.startAccountAdd()
 		}
+		if _, ok := m.usageGrid(); ok {
+			return m, nil
+		}
 		if index, ok := m.usageMouseRowIndex(msg.Y); ok {
 			m.cursor = index
 			if m.registerMouseClick("account:" + m.rows[index].ID) {
@@ -1145,16 +1169,8 @@ func (m Model) updateMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		}
 	case settingsTab:
 		if msg.Y >= 5 {
-			innerHeight := max(1, m.height-2)
-			maxRows := max(1, (innerHeight-8)/2)
-			start, end := visibleRange(tuiSettingsRows, m.settingsCursor, maxRows)
-			row := (msg.Y - 5) / 2
-			if row >= 0 && row < end-start {
-				index := start + row
+			if index, ok := m.settingsRowAt(msg.Y - 5); ok {
 				items := m.settingsItems()
-				if index >= len(items) {
-					return m, nil
-				}
 				m.settingsCursor = index
 				contentWidth := tuiContentWidth(m.width)
 				layout := settingsValueLayoutFor(items[index].label, items[index].value, contentWidth)
@@ -1803,6 +1819,9 @@ func (m Model) renderEmpty(width int, title, body string) string {
 }
 
 func (m Model) renderAccountList(width, height int) string {
+	if grid, ok := m.gridView(width, height); ok {
+		return strings.Join(grid.lines, "\n")
+	}
 	if width >= tuiWideAt {
 		return m.renderWideList(width, height)
 	}
@@ -2177,13 +2196,15 @@ func (m Model) settingsItems() []settingsItem {
 	return []settingsItem{
 		{"Usage bars", display, "Choose which side of each limit the bars represent."},
 		{"Bar fill", sideText(m.settings.BarFill), "Choose which side of the track contains the filled bar."},
-		{"Bar layout", barOrderText(m.settings.BarOrder), "Choose the order of percent, bar, and reset countdown."},
+		{"Bar layout", barOrderText(m.settings.BarOrder), "Choose the order of percent, bar, and reset countdown in the list."},
 		{"Show percent", onOffText(m.settings.PercentVisible()), "Show the percentage next to each bar."},
 		{"Show reset", onOffText(m.settings.ResetVisible()), "Show the reset countdown next to each bar."},
-		{"Show bar", onOffText(m.settings.BarVisible()), "Show the usage bar itself."},
+		{"Show bar", onOffText(m.settings.BarVisible()), "Show the usage bar itself in the list."},
 		{"Color palette", colorThemeText(m.settings.ColorTheme), colorThemeDescription(m.settings.ColorTheme)},
 		{"Auto-refresh", refreshIntervalText(m.settings.AutoRefreshSeconds), "Refresh usage automatically after the selected interval."},
-		{"Compact mode", onOffText(m.settings.CompactMode), "Hide reset times shown under each account's bars."},
+		{"Compact mode", onOffText(m.settings.CompactMode), "Hide reset times shown under each account's bars in the list."},
+		{"Tiles view", onOffText(m.settings.LabTiles), "Each account is a tile that fills with its 5-hour limit. Press v on the Usage tab to switch."},
+		{"Cards view", onOffText(m.settings.LabCards), "One box per provider with a row per account. Press v on the Usage tab to switch."},
 	}
 }
 
@@ -2200,13 +2221,70 @@ func settingsValueLayoutFor(label, value string, width int) settingsValueLayout 
 	return settingsValueLayout{label: label, value: ansi.Truncate("‹ "+value+" ›", valueMax, "…")}
 }
 
+// settingsRowHeight is a setting and its description, below the heading when it
+// starts the lab category. A blank line sets the heading apart from the
+// settings above it.
+func settingsRowHeight(index, start int) int {
+	switch {
+	case index != tuiLabStart:
+		return 2
+	case index == start:
+		return 3
+	default:
+		return 4
+	}
+}
+
+// settingsVisibleRange picks the settings around the cursor that fit.
+func (m Model) settingsVisibleRange(height int) (int, int) {
+	fits := func(start, end int) bool {
+		if start < 0 || end > tuiSettingsRows {
+			return false
+		}
+		used := 0
+		for index := start; index < end; index++ {
+			used += settingsRowHeight(index, start)
+		}
+		return used <= height-8
+	}
+	start, end := m.settingsCursor, m.settingsCursor+1
+	for grown := true; grown; {
+		grown = false
+		if fits(start, end+1) {
+			end, grown = end+1, true
+		}
+		if fits(start-1, end) {
+			start, grown = start-1, true
+		}
+	}
+	return start, end
+}
+
+// settingsRowAt maps a line of the settings list to a setting.
+func (m Model) settingsRowAt(line int) (int, bool) {
+	start, end := m.settingsVisibleRange(max(1, m.height-2))
+	for index := start; index < end; index++ {
+		height := settingsRowHeight(index, start)
+		if line < height {
+			return index, line >= height-2 // Not on the category heading.
+		}
+		line -= height
+	}
+	return 0, false
+}
+
 func (m Model) renderSettingsTab(width, height int) string {
 	items := m.settingsItems()
-	maxRows := max(1, (height-8)/2)
-	start, end := visibleRange(len(items), m.settingsCursor, maxRows)
+	start, end := m.settingsVisibleRange(height)
 	lines := []string{""}
 	for i := start; i < end; i++ {
 		item := items[i]
+		if i == tuiLabStart {
+			if i > start {
+				lines = append(lines, "")
+			}
+			lines = append(lines, "  "+tuiMutedStyle.Bold(true).Render("LAB")+tuiMutedStyle.Render("  Experimental and off by default. May change or go away."))
+		}
 		marker, labelStyle := "  ", lipgloss.NewStyle().Foreground(textColor).Bold(true)
 		if i == m.settingsCursor {
 			marker, labelStyle = selectedRowVisual(m.tabRowFocused)
@@ -2231,12 +2309,13 @@ func (m Model) renderHelp(width int) string {
 	rows := []string{
 		key.Render("tab") + "Focus the tab row",
 		key.Render("←/→") + "Switch the focused tab",
-		key.Render("↑/k  ↓/j") + "Move selection",
+		key.Render("↑/k  ↓/j") + "Move selection, or scroll tiles and cards",
 		key.Render("enter") + "Select or activate",
-		key.Render("a") + "Add an account",
-		key.Render("x") + "Reauthenticate selected account",
-		key.Render("e") + "Rename selected account",
-		key.Render("d") + "Remove selected account",
+		key.Render("a") + "Add an account (list only)",
+		key.Render("x") + "Reauthenticate selected account (list only)",
+		key.Render("e") + "Rename selected account (list only)",
+		key.Render("d") + "Remove selected account (list only)",
+		key.Render("v") + "Switch between the list and the lab views turned on in Settings",
 		key.Render("r") + "Refresh usage data",
 		key.Render("? / esc") + "Close this help",
 		key.Render("q") + "Quit",
@@ -2272,6 +2351,12 @@ func (m Model) renderFooter(width int) string {
 		}
 	case usageTab:
 		help = "↑/↓ navigate   q quit   a add   x reauth   e rename   d remove   r refresh   ? help"
+		if len(m.settings.AvailableLayouts()) > 1 {
+			help = strings.Replace(help, "r refresh", "v view   r refresh", 1)
+		}
+		if _, ok := m.usageGrid(); ok {
+			help = "v view   r refresh   ? help"
+		}
 	case settingsTab:
 		help = "↑/↓ setting   q quit   ←/→ change   tab focuses tabs   ? help"
 	}
@@ -2429,13 +2514,7 @@ func renderBarTrack(displayValue float64, trackWidth int, barFill string, barSty
 	if trackWidth == 0 {
 		return ""
 	}
-	filled := int((displayValue/100)*float64(trackWidth) + 0.5)
-	if displayValue > 0 && filled == 0 {
-		filled = 1
-	}
-	if filled > trackWidth {
-		filled = trackWidth
-	}
+	filled := filledCells(displayValue, trackWidth)
 	trackStyle := lipgloss.NewStyle().Foreground(dimTrackColor)
 	if barStyle.GetStrikethrough() {
 		trackStyle = lipgloss.NewStyle().Foreground(blockedColor).Strikethrough(true).Faint(true)
@@ -2446,6 +2525,16 @@ func renderBarTrack(displayValue float64, trackWidth int, barFill string, barSty
 		return emptyTrack + filledBar
 	}
 	return filledBar + emptyTrack
+}
+
+// filledCells is how much of a width a percentage fills: at least one cell for
+// anything above zero.
+func filledCells(percent float64, width int) int {
+	filled := int((percent/100)*float64(width) + 0.5)
+	if percent > 0 && filled == 0 {
+		filled = 1
+	}
+	return min(filled, width)
 }
 
 type semanticPalette struct {
@@ -2466,7 +2555,10 @@ func semanticPaletteFor(theme string) semanticPalette {
 }
 
 func usageLipglossColor(used float64, theme string) lipgloss.TerminalColor {
-	palette := semanticPaletteFor(theme)
+	return semanticPaletteFor(theme).forUsage(used)
+}
+
+func (palette semanticPalette) forUsage(used float64) lipgloss.TerminalColor {
 	switch {
 	case used >= 65:
 		return palette.bad

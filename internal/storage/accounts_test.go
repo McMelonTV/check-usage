@@ -9,7 +9,7 @@ import (
 
 func TestSettingsUseSeparateFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "accounts.json")
-	settings := Settings{UsageDisplay: "remaining", BarFill: "right", BarOrder: "percent_bar_reset", ShowBar: new(true), ShowPercent: new(true), ShowReset: new(false), ColorTheme: "colorblind", AutoRefreshSeconds: 0, CompactMode: true}
+	settings := Settings{UsageDisplay: "remaining", BarFill: "right", BarOrder: "percent_bar_reset", ShowBar: new(true), ShowPercent: new(true), ShowReset: new(false), ColorTheme: "colorblind", AutoRefreshSeconds: 0, CompactMode: true, UsageLayout: LayoutTiles, LabTiles: true}
 	if err := SaveSettings(path, settings); err != nil {
 		t.Fatalf("saveSettings() error = %v", err)
 	}
@@ -17,11 +17,31 @@ func TestSettingsUseSeparateFile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("loadSettings() error = %v", err)
 	}
-	if loaded.UsageDisplay != "remaining" || loaded.BarFill != "right" || loaded.BarOrder != "percent_bar_reset" || !loaded.BarVisible() || !loaded.PercentVisible() || loaded.ResetVisible() || loaded.ColorTheme != "colorblind" || loaded.AutoRefreshSeconds != 0 || !loaded.CompactMode {
+	if loaded.UsageDisplay != "remaining" || loaded.BarFill != "right" || loaded.BarOrder != "percent_bar_reset" || !loaded.BarVisible() || !loaded.PercentVisible() || loaded.ResetVisible() || loaded.ColorTheme != "colorblind" || loaded.AutoRefreshSeconds != 0 || !loaded.CompactMode || loaded.UsageLayout != LayoutTiles || !loaded.LabTiles || loaded.LabCards {
 		t.Fatalf("settings did not round-trip: %#v", loaded)
 	}
 	if settingsPath(path) == path || filepath.Base(settingsPath(path)) != "settings.json" {
 		t.Fatalf("settings path = %q", settingsPath(path))
+	}
+}
+
+func TestLabLayoutNeedsOptIn(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "accounts.json")
+	for _, tt := range []struct {
+		content, want string
+	}{
+		{`{}`, LayoutList},
+		{`{"usage_layout":"tiles"}`, LayoutList},
+		{`{"usage_layout":"tiles","lab_cards":true}`, LayoutList},
+		{`{"usage_layout":"cards","lab_cards":true}`, LayoutCards},
+		{`{"usage_layout":"unknown","lab_tiles":true}`, LayoutList},
+	} {
+		if err := os.WriteFile(settingsPath(path), []byte(tt.content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if settings, err := LoadSettings(path); err != nil || settings.UsageLayout != tt.want {
+			t.Errorf("%s loads as %q, %v, want %q", tt.content, settings.UsageLayout, err, tt.want)
+		}
 	}
 }
 

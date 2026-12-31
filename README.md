@@ -286,6 +286,10 @@ cu version                                         # Show installed version
 </p>
 
 - **Dashboard controls:** Switch between **Usage**, **Resets**, and **Settings** tabs. Press `r` to refresh, `e` to rename a shared account, `d` twice to remove it (when permitted), and `q` to quit. Display preferences stay local to each terminal client.
+- **Lab:** Experimental features are off by default and may change or go away. Turn each one on separately under **Lab** in **Settings**. The current ones are two extra layouts for the **Usage** tab that group accounts by provider; press `v` there to switch between the list and the layouts you turned on. They are for reading only: select, add, rename, reauthenticate, and remove accounts in the list. Color shows how much is left, and shape shows which limit it is. The list is shown instead when the terminal is too short for them.
+  - **Tiles:** Each tile fills with its 5-hour limit. The thin lines below it are the longer limits: a week is cut into 7 and a month into 4.
+  - **Cards:** One box per provider with a row per account. The filled block is the 5-hour limit and the thin line is the longer limit named below the box. Any other limit, such as a second long window or a model limit, gets its own labeled row. Cards need the least space.
+  - Both count the accounts that are ready to use and list the next ones to come back.
 - **Caching & rate limits:** Clients display cached usage immediately and mark it stale when offline. Manual refreshes share the server cache and coalesce overlapping requests, enforcing minimum refresh intervals (**≥ 5 minutes** for native Antigravity and Claude; **≥ 30 seconds** for Codex, OpenCode Go, DeepSeek, and Cursor; **≥ 1 minute** for other providers) with automatic backoff on HTTP 429 responses. Failed probes back off while retaining the last measured values, and slow providers do not block account discovery or other accounts. Source metadata distinguishes native reads from API fallback.
 - Banked reset claiming is not implemented.
 
