@@ -74,7 +74,7 @@ func (service *Service) SaveNativeAccount(request NativeAccount) (AccountMutatio
 	return AccountMutation{Action: action, Account: account.public()}, nil
 }
 
-func (service *Service) nativeUsage(ctx context.Context, account *storedAccount, refresh bool) (UsageResult, bool, error) {
+func (service *Service) nativeUsage(ctx context.Context, account *storedAccount, mode refreshMode) (UsageResult, bool, error) {
 	config := *account.AuthData.Native
 	entry, cached, err := service.loadCache(account.ID)
 	if err != nil {
@@ -83,7 +83,7 @@ func (service *Service) nativeUsage(ctx context.Context, account *storedAccount,
 	fromCache := func() UsageResult {
 		return UsageResult{Account: account.public(), Metrics: publicMetrics(entry.ProviderUsage.Metrics), Snapshot: nativeSnapshot(*entry.ProviderUsage, entry.ResetCredits, entry.FetchedAt), Cached: true, Error: entry.NativeError, Source: firstNonEmpty(entry.Source, "native_cli")}
 	}
-	if !refresh || entry.NextFetchAt > service.now().Unix() {
+	if mode == cacheOnly || mode == refreshDue && entry.NextFetchAt > service.now().Unix() {
 		if cached && entry.ProviderUsage != nil {
 			return fromCache(), false, nil
 		}
@@ -108,7 +108,7 @@ func (service *Service) nativeUsage(ctx context.Context, account *storedAccount,
 		if config.Fallback && account.AuthData.Type != "native_cli" && account.Provider != providers.Antigravity {
 			fallback := *account
 			fallback.AuthData.Native = nil
-			result, changed, fallbackErr := service.usageForAccount(ctx, &fallback, true)
+			result, changed, fallbackErr := service.usageForAccount(ctx, &fallback, mode)
 			fallback.AuthData.Native = account.AuthData.Native
 			if changed {
 				*account = fallback

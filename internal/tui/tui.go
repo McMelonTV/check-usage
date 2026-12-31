@@ -66,7 +66,9 @@ var (
 	tuiBorderStyle = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(borderColor).Padding(0, 1)
 )
 
-type tuiDataLoader func() ([]usage.Row, []storage.Account, storage.Settings, map[string]*codexapi.ResetCreditsPayload, error)
+// tuiDataLoader reads the dashboard. With force it asks every provider now
+// instead of accepting readings within their minimum refresh intervals.
+type tuiDataLoader func(force bool) dashboardLoadedMsg
 
 type resetLoader func(string) (*codexapi.ResetCreditsPayload, error)
 
@@ -75,8 +77,10 @@ type dashboardLoadedMsg struct {
 	accounts   []storage.Account
 	settings   storage.Settings
 	resetCache map[string]*codexapi.ResetCreditsPayload
+	notice     string
 	err        error
 	at         time.Time
+	version    int
 }
 
 type resetLoadedMsg struct {
@@ -138,6 +142,8 @@ type Model struct {
 	width         int
 	height        int
 	loading       bool
+	forcing       bool
+	loadVersion   int
 	initialized   bool
 	showHelp      bool
 	tabRowFocused bool
@@ -187,36 +193,37 @@ func NewModel(accountsPath string, client *http.Client) Model {
 		loading:      true,
 		settings:     storage.DefaultSettings(),
 	}
-	m.loader = func() ([]usage.Row, []storage.Account, storage.Settings, map[string]*codexapi.ResetCreditsPayload, error) {
+	// Local accounts have no server interval to skip, so every load is a full one.
+	m.loader = func(bool) dashboardLoadedMsg {
 		store, err := storage.LoadAccountsOrEmpty(accountsPath)
 		if err != nil {
-			return nil, nil, storage.Settings{}, nil, err
+			return dashboardLoadedMsg{err: err}
 		}
 		if store.NeedsSave {
 			if err := storage.SaveAccounts(accountsPath, store); err != nil {
-				return nil, nil, storage.Settings{}, nil, err
+				return dashboardLoadedMsg{err: err}
 			}
 		}
 
 		rows, err := usage.CollectRows(accountsPath, client)
 		if err != nil {
-			return nil, nil, storage.Settings{}, nil, err
+			return dashboardLoadedMsg{err: err}
 		}
 		store, err = storage.LoadAccountsOrEmpty(accountsPath)
 		if err != nil {
-			return nil, nil, storage.Settings{}, nil, err
+			return dashboardLoadedMsg{err: err}
 		}
 		settings, err := storage.LoadSettings(accountsPath)
 		if err != nil {
-			return nil, nil, storage.Settings{}, nil, err
+			return dashboardLoadedMsg{err: err}
 		}
 		cache, err := storage.LoadCache(store.Accounts)
 		if err != nil {
-			return nil, nil, storage.Settings{}, nil, err
+			return dashboardLoadedMsg{err: err}
 		}
 		accounts := append([]storage.Account(nil), store.Accounts...)
 		usage.SortAccounts(accounts)
-		return rows, accounts, settings, resetPayloadCache(cache), nil
+		return dashboardLoadedMsg{rows: rows, accounts: accounts, settings: settings, resetCache: resetPayloadCache(cache)}
 	}
 	m.resetLoader = func(accountID string) (*codexapi.ResetCreditsPayload, error) {
 		return loadResetCredits(accountsPath, accountID, client)
@@ -290,14 +297,15 @@ func loadResetCredits(accountsPath, accountID string, client *http.Client) (*cod
 }
 
 func (m Model) Init() tea.Cmd {
-	return tea.Batch(m.loadDashboard(), spinnerTick())
+	return tea.Batch(m.loadDashboard(false), spinnerTick())
 }
 
-func (m Model) loadDashboard() tea.Cmd {
-	loader := m.loader
+func (m Model) loadDashboard(force bool) tea.Cmd {
+	loader, version := m.loader, m.loadVersion
 	return func() tea.Msg {
-		rows, accounts, settings, resetCache, err := loader()
-		return dashboardLoadedMsg{rows: rows, accounts: accounts, settings: settings, resetCache: resetCache, err: err, at: time.Now()}
+		msg := loader(force)
+		msg.at, msg.version = time.Now(), version
+		return msg
 	}
 }
 
@@ -368,11 +376,35 @@ func (m Model) beginRefresh() (Model, tea.Cmd) {
 	m.notice = ""
 	m.spinnerStep = 0
 	m.timerVersion++
-	return m, tea.Batch(m.loadDashboard(), spinnerTick())
+	return m, tea.Batch(m.loadDashboard(false), spinnerTick())
+}
+
+// forceRefresh starts the refresh the user asked for. It replaces an automatic
+// one that is still running, whose late result is then dropped by its version.
+func (m Model) forceRefresh() (Model, tea.Cmd) {
+	if m.forcing {
+		return m, nil
+	}
+	if m.tab == resetsTab && len(m.resetAccounts()) > 0 {
+		m.resetPayload, m.resetErr, m.resetAccountID = nil, nil, ""
+		m.resetLoading = true
+	}
+	m.loading, m.forcing = true, true
+	m.err = nil
+	m.consumeArmed, m.removeArmed, m.notice = "", "", ""
+	m.loadVersion++
+	m.timerVersion++
+	return m, tea.Batch(m.loadDashboard(true), spinnerTick())
 }
 
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	if m.editingName {
+		if loaded, ok := msg.(dashboardLoadedMsg); ok && loaded.version == m.loadVersion {
+			// New rows could move the account being renamed, so they wait for
+			// the next refresh, which this load must not block.
+			m.loading, m.forcing = false, false
+			return m, m.scheduleAutoRefresh()
+		}
 		return m.updateNameEditor(msg)
 	}
 
@@ -381,7 +413,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.width, m.height = msg.Width, msg.Height
 
 	case dashboardLoadedMsg:
-		m.loading = false
+		if msg.version != m.loadVersion {
+			return m, nil
+		}
+		m.loading, m.forcing = false, false
 		m.err = msg.err
 		if msg.err == nil {
 			m.rows = msg.rows
@@ -400,8 +435,14 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if m.tab == resetsTab && m.resetAccountID == "" && len(m.resetAccounts()) > 0 {
 				m.showFocusedResetCache()
 				m.resetLoading = true
+				m.notice = msg.notice
 				return m, tea.Batch(m.scheduleAutoRefresh(), m.loadSelectedResets(), spinnerTick())
 			}
+			if msg.notice != "" {
+				m.notice = msg.notice
+			}
+		} else if m.tab == resetsTab && m.resetAccountID == "" {
+			m.showFocusedResetCache()
 		}
 		return m, m.scheduleAutoRefresh()
 
@@ -439,7 +480,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.removeArmed = ""
 		m.loading = true
 		m.timerVersion++
-		return m, tea.Batch(m.loadDashboard(), spinnerTick())
+		return m, tea.Batch(m.loadDashboard(false), spinnerTick())
 
 	case authCodeLoadedMsg:
 		if msg.version != m.authVersion {
@@ -493,7 +534,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.applyLocalReload()
 		m.loading = true
 		m.timerVersion++
-		return m, tea.Batch(m.loadDashboard(), spinnerTick())
+		return m, tea.Batch(m.loadDashboard(false), spinnerTick())
 
 	case autoRefreshTickMsg:
 		if msg.version == m.timerVersion && !m.loading {
@@ -577,20 +618,16 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, nil
 		}
+		if key == "r" {
+			updated, cmd := m.forceRefresh()
+			return updated, cmd
+		}
 		if m.tabRowFocused {
 			if key == "up" || key == "k" || key == "down" || key == "j" {
 				m.tabRowFocused = false
 				return m.updateActiveTab(key)
 			}
 			return m, nil
-		}
-		if key == "r" {
-			if m.tab == resetsTab && !m.loading {
-				m.resetPayload, m.resetErr, m.resetAccountID = nil, nil, ""
-				m.resetLoading = true
-			}
-			updated, cmd := m.beginRefresh()
-			return updated, cmd
 		}
 		return m.updateActiveTab(key)
 	}
@@ -2316,7 +2353,7 @@ func (m Model) renderHelp(width int) string {
 		key.Render("e") + "Rename selected account (list only)",
 		key.Render("d") + "Remove selected account (list only)",
 		key.Render("v") + "Switch between the list and the lab views turned on in Settings",
-		key.Render("r") + "Refresh usage data",
+		key.Render("r") + "Refresh every account now",
 		key.Render("? / esc") + "Close this help",
 		key.Render("q") + "Quit",
 		"",

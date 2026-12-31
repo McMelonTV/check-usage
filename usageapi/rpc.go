@@ -156,13 +156,14 @@ func (server RPCServer) Handle(ctx context.Context, request RPCRequest) RPCRespo
 		var params struct {
 			Account string `json:"account"`
 			Refresh *bool  `json:"refresh"`
+			Force   bool   `json:"force"`
 		}
 		if err = decodeParams(request.Params, &params); err == nil {
-			refresh := true
-			if params.Refresh != nil {
-				refresh = *params.Refresh
+			if params.Force {
+				result, err = server.Service.ForceUsage(ctx, params.Account)
+			} else {
+				result, err = server.Service.Usage(ctx, params.Account, params.Refresh == nil || *params.Refresh)
 			}
-			result, err = server.Service.Usage(ctx, params.Account, refresh)
 		}
 	case "resets.get":
 		var params struct {
@@ -266,7 +267,7 @@ func discoverResult() any {
 			{"auth.oauth.complete", "Exchange the pasted code and persist the account.", `{"provider":"claude","session_id":"...","code":"...","name":"optional"}`},
 			{"auth.browser.begin", "Begin Cursor browser authorization.", `{"provider":"cursor"}`},
 			{"auth.browser.poll", "Poll and persist browser authorization.", `{"provider":"cursor","session_id":"...","name":"optional","account":"optional id|name"}`},
-			{"usage.get", "Get usage for one or all accounts; refresh defaults to true.", `{"account":"optional","refresh":true}`},
+			{"usage.get", "Get usage for one or all accounts; refresh defaults to true. force refreshes now instead of waiting for the minimum interval, within a small allowance and not during a provider's rate limit.", `{"account":"optional","refresh":true,"force":false}`},
 			{"resets.get", "Get banked resets for one Codex or Claude account; refresh defaults to true. Claude banked resets come with its rate-limited usage, so a refresh within its throttle returns cached resets.", `{"account":"...","refresh":true}`},
 			{"settings.get", "Get application settings.", "{}"},
 			{"settings.set", "Replace application settings; invalid values are normalized.", `Settings object`},

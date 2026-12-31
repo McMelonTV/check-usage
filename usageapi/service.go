@@ -397,9 +397,73 @@ func accountNameExists(accounts []storedAccount, name string) bool {
 	return false
 }
 
+// refreshMode says when a usage read may ask the provider.
+type refreshMode int
+
+const (
+	// cacheOnly never asks the provider.
+	cacheOnly refreshMode = iota
+	// refreshDue asks once the minimum interval and any backoff have passed.
+	refreshDue
+	// refreshNow skips the minimum interval. usageOne downgrades it when a
+	// forced refresh has to wait, so the fetchers need not check for that.
+	refreshNow
+)
+
+// forceFreshFor is how old a reading may be for a forced refresh to reuse it,
+// so that pressing refresh repeatedly costs nothing.
+const forceFreshFor = 10 * time.Second
+
+// forceAllowance limits forced refreshes of one account: burst in a row, then
+// one more per interval.
+type forceAllowance struct {
+	burst    int
+	interval time.Duration
+}
+
+// forceAllowances lists the providers whose usage endpoint is known to be
+// tightly limited. Claude publishes no numbers; clients have measured about 5
+// quick requests and then 28 to 30 an hour, shared by every app on the account.
+// Together with automatic refreshes this stays below that. Codex's own client
+// polls every 5 to 60 seconds, and no limit is known for the others.
+var forceAllowances = map[string]forceAllowance{
+	providers.Claude: {burst: 3, interval: 3 * time.Minute},
+}
+
+// spendForce takes one forced refresh from the account's allowance and reports
+// whether there was one left.
+//
+// Each forced refresh pays for one interval, starting now or where the last
+// payment ends. Being paid up burst-1 intervals or less ahead leaves room for
+// another.
+func (entry *cacheEntry) spendForce(allowance forceAllowance, now time.Time) bool {
+	paidUntil := time.Unix(max(entry.ForcePaidUntil, now.Unix()), 0)
+	if paidUntil.Sub(now) > time.Duration(allowance.burst-1)*allowance.interval {
+		return false
+	}
+	entry.ForcePaidUntil = paidUntil.Add(allowance.interval).Unix()
+	return true
+}
+
 // Usage returns one account or all accounts when target is empty. When refresh
 // is false it performs no provider requests and only reads cached data.
 func (service *Service) Usage(ctx context.Context, target string, refresh bool) ([]UsageResult, error) {
+	if refresh {
+		return service.usage(ctx, target, refreshDue)
+	}
+	return service.usage(ctx, target, cacheOnly)
+}
+
+// ForceUsage is Usage for a refresh someone asked for by hand: it reads every
+// selected account now instead of waiting out the minimum refresh intervals.
+// Readings under forceFreshFor old are reused. Accounts whose provider answered
+// HTTP 429, or whose forceAllowances entry is used up, refresh when next due.
+func (service *Service) ForceUsage(ctx context.Context, target string) ([]UsageResult, error) {
+	return service.usage(ctx, target, refreshNow)
+}
+
+func (service *Service) usage(ctx context.Context, target string, mode refreshMode) ([]UsageResult, error) {
+	requestedAt := service.now().Unix()
 	unlock, err := service.lockAccounts()
 	if err != nil {
 		return nil, err
@@ -435,14 +499,14 @@ func (service *Service) Usage(ctx context.Context, target string, refresh bool) 
 				results[index] = UsageResult{Account: account.public(), Error: "Usage refresh cancelled"}
 				return
 			}
-			results[index] = service.usageOne(ctx, account.ID, refresh)
+			results[index] = service.usageOne(ctx, account.ID, mode, requestedAt)
 		}(index, account)
 	}
 	group.Wait()
 	return results, nil
 }
 
-func (service *Service) usageOne(ctx context.Context, id string, refresh bool) UsageResult {
+func (service *Service) usageOne(ctx context.Context, id string, mode refreshMode, requestedAt int64) UsageResult {
 	value, _ := service.accountLocks.LoadOrStore(id, &sync.Mutex{})
 	lock := value.(*sync.Mutex)
 	lock.Lock()
@@ -464,7 +528,27 @@ func (service *Service) usageOne(ctx context.Context, id string, refresh bool) U
 	account := store.Accounts[index]
 	original := account
 	unlock()
-	result, changed, fetchErr := service.usageForAccount(ctx, &account, refresh)
+	if mode == refreshNow {
+		previous, _, err := service.loadCache(id)
+		if err != nil {
+			return UsageResult{Account: account.public(), Error: "Cannot read server usage cache"}
+		}
+		allowance, limited := forceAllowances[account.Provider]
+		switch {
+		case previous.BackoffUntil > service.now().Unix():
+			mode = refreshDue
+		case previous.FetchedAt+int64(forceFreshFor.Seconds()) > requestedAt:
+			// Includes a read that finished while this one waited for it.
+			mode = cacheOnly
+		case limited:
+			if !previous.spendForce(allowance, service.now()) {
+				mode = refreshDue
+			} else if err := service.saveCache(id, previous); err != nil {
+				return UsageResult{Account: account.public(), Error: "Cannot save server usage cache"}
+			}
+		}
+	}
+	result, changed, fetchErr := service.usageForAccount(ctx, &account, mode)
 	if fetchErr != nil {
 		result = UsageResult{Account: account.public(), Error: fetchErr.Error()}
 	}
@@ -479,8 +563,13 @@ func (service *Service) usageOne(ctx context.Context, id string, refresh bool) U
 		}
 	}
 	minRefresh := service.minRefreshFor(account.Provider)
-	if refresh && minRefresh > 0 && entry.NextFetchAt <= service.now().Unix() {
-		entry.NextFetchAt = service.now().Add(minRefresh).Unix()
+	backingOff := entry.BackoffUntil > service.now().Unix()
+	if backingOff {
+		result.RateLimitedUntilMillis = entry.BackoffUntil * 1000
+	}
+	if minRefresh > 0 && (mode == refreshDue && entry.NextFetchAt <= service.now().Unix() || mode == refreshNow && !backingOff) {
+		// A forced read may already have set a longer interval of its own.
+		entry.NextFetchAt = max(entry.NextFetchAt, service.now().Add(minRefresh).Unix())
 		if err := service.saveCache(id, entry); err != nil {
 			result.Error = "Cannot save server usage cache"
 		}
@@ -588,7 +677,7 @@ func (service *Service) legacyResetCredits(ctx context.Context, target string, r
 		return ResetCreditsResult{Account: account.public(), Credits: publicResetCredits(entry.ResetCredits), Cached: true}, nil
 	}
 	if account.AuthData.Native != nil {
-		_, changed, fetchErr := service.nativeUsage(ctx, account, true)
+		_, changed, fetchErr := service.nativeUsage(ctx, account, refreshDue)
 		if changed {
 			if err := service.saveAccounts(store); err != nil {
 				return ResetCreditsResult{}, err
@@ -634,7 +723,7 @@ func (service *Service) legacyResetCredits(ctx context.Context, target string, r
 // resets, honoring the usage throttle: within it the cached credits are
 // returned and marked as cached.
 func (service *Service) claudeResetCredits(ctx context.Context, store *accountsStore, account *storedAccount) (ResetCreditsResult, error) {
-	usage, changed, err := service.claudeUsage(ctx, account, true)
+	usage, changed, err := service.claudeUsage(ctx, account, refreshDue)
 	if changed {
 		if saveErr := service.saveAccounts(store); saveErr != nil {
 			return ResetCreditsResult{}, saveErr
@@ -659,9 +748,9 @@ func (service *Service) claudeResetCredits(ctx context.Context, store *accountsS
 	return ResetCreditsResult{Account: account.public(), Credits: publicResetCredits(entry.ResetCredits), Cached: stale}, nil
 }
 
-func (service *Service) usageForAccount(ctx context.Context, account *storedAccount, refresh bool) (UsageResult, bool, error) {
+func (service *Service) usageForAccount(ctx context.Context, account *storedAccount, mode refreshMode) (UsageResult, bool, error) {
 	minRefresh := service.minRefreshFor(account.Provider)
-	if refresh && minRefresh > 0 && account.AuthData.Native == nil && account.Provider != providers.Claude {
+	if mode == refreshDue && minRefresh > 0 && account.AuthData.Native == nil && account.Provider != providers.Claude {
 		entry, exists, err := service.loadCache(account.ID)
 		if err != nil {
 			return UsageResult{}, false, err
@@ -670,11 +759,11 @@ func (service *Service) usageForAccount(ctx context.Context, account *storedAcco
 			return UsageResult{}, false, fmt.Errorf("provider refresh is backing off; try again later")
 		}
 		if exists && entry.FetchedAt > 0 && (entry.NextFetchAt > service.now().Unix() || service.now().Before(time.Unix(entry.FetchedAt, 0).Add(minRefresh))) {
-			return service.usageForAccount(ctx, account, false)
+			return service.usageForAccount(ctx, account, cacheOnly)
 		}
 	}
 	if account.AuthData.Native != nil {
-		return service.nativeUsage(ctx, account, refresh)
+		return service.nativeUsage(ctx, account, mode)
 	}
 	provider, ok := providerDefinitions[account.Provider]
 	if !ok {
@@ -688,7 +777,7 @@ func (service *Service) usageForAccount(ctx context.Context, account *storedAcco
 		if err != nil {
 			return UsageResult{}, false, err
 		}
-		if !refresh {
+		if mode == cacheOnly {
 			if !cached || entry.ProviderUsage == nil {
 				return UsageResult{}, false, fmt.Errorf("no cached usage for account %q", account.Name)
 			}
@@ -716,7 +805,7 @@ func (service *Service) usageForAccount(ctx context.Context, account *storedAcco
 		}
 		if err != nil {
 			if delay, limited := rateLimitDelay(err); limited {
-				entry.NextFetchAt = service.now().Add(delay).Unix()
+				entry.backOff(service.now().Add(delay))
 				if saveErr := service.saveCache(account.ID, entry); saveErr != nil {
 					return UsageResult{}, false, saveErr
 				}
@@ -743,13 +832,13 @@ func (service *Service) usageForAccount(ctx context.Context, account *storedAcco
 		return UsageResult{Account: account.public(), Metrics: publicMetrics(usage.Metrics)}, changed, nil
 	}
 	if provider.ID == providerClaude {
-		return service.claudeUsage(ctx, account, refresh)
+		return service.claudeUsage(ctx, account, mode)
 	}
 	entry, cached, err := service.loadCache(account.ID)
 	if err != nil {
 		return UsageResult{}, false, err
 	}
-	if !refresh {
+	if mode == cacheOnly {
 		result, ok := cachedUsageResult(account, entry, cached)
 		if !ok {
 			return UsageResult{}, false, fmt.Errorf("no cached usage for account %q", account.Name)
@@ -760,7 +849,7 @@ func (service *Service) usageForAccount(ctx context.Context, account *storedAcco
 	changed, err := service.refreshCredentials(ctx, account)
 	if err != nil {
 		if delay, limited := rateLimitDelay(err); limited {
-			entry.NextFetchAt = service.now().Add(delay).Unix()
+			entry.backOff(service.now().Add(delay))
 			if saveErr := service.saveCache(account.ID, entry); saveErr != nil {
 				return UsageResult{}, false, saveErr
 			}
@@ -788,7 +877,7 @@ func (service *Service) usageForAccount(ctx context.Context, account *storedAcco
 	requests.Wait()
 	if usageErr != nil {
 		if delay, limited := rateLimitDelay(usageErr); limited {
-			entry.NextFetchAt = service.now().Add(delay).Unix()
+			entry.backOff(service.now().Add(delay))
 			if saveErr := service.saveCache(account.ID, entry); saveErr != nil {
 				return UsageResult{}, changed, saveErr
 			}
@@ -824,7 +913,7 @@ func (service *Service) usageForAccount(ctx context.Context, account *storedAcco
 	return UsageResult{Account: account.public(), Snapshot: publicSnapshot(snapshot), Metrics: publicMetrics(providerUsage.Metrics)}, changed, nil
 }
 
-func (service *Service) claudeUsage(ctx context.Context, account *storedAccount, refresh bool) (UsageResult, bool, error) {
+func (service *Service) claudeUsage(ctx context.Context, account *storedAccount, mode refreshMode) (UsageResult, bool, error) {
 	entry, cached, err := service.loadCache(account.ID)
 	if err != nil {
 		return UsageResult{}, false, err
@@ -838,11 +927,11 @@ func (service *Service) claudeUsage(ctx context.Context, account *storedAccount,
 	now := service.now()
 	// The usage endpoint is rate limited: within the throttle window (shared
 	// with the dashboard through the cache) serve the cache instead.
-	if !refresh || entry.NextFetchAt > now.Unix() {
+	if mode == cacheOnly || mode == refreshDue && entry.NextFetchAt > now.Unix() {
 		if result, ok := cachedResult(); ok {
 			return result, false, nil
 		}
-		if !refresh {
+		if mode == cacheOnly {
 			return UsageResult{}, false, fmt.Errorf("no cached usage for account %q", account.Name)
 		}
 	}
@@ -858,7 +947,7 @@ func (service *Service) claudeUsage(ctx context.Context, account *storedAccount,
 	}
 	if err != nil {
 		if delay, limited := claudeapi.RateLimitDelay(err); limited {
-			entry.NextFetchAt = now.Add(delay).Unix()
+			entry.backOff(now.Add(delay))
 			if saveErr := service.saveCache(account.ID, entry); saveErr != nil {
 				return UsageResult{}, changed, saveErr
 			}
@@ -906,6 +995,11 @@ func claudeSnapshot(entry cacheEntry) *UsageSnapshot {
 }
 
 var errResetCreditsNotCached = errors.New("banked resets not cached")
+
+// backOff records that the provider refused requests until the given time.
+func (entry *cacheEntry) backOff(until time.Time) {
+	entry.NextFetchAt, entry.BackoffUntil = until.Unix(), until.Unix()
+}
 
 func rateLimitDelay(err error) (time.Duration, bool) {
 	if delay, limited := claudeapi.RateLimitDelay(err); limited {
