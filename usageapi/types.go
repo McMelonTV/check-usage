@@ -97,14 +97,17 @@ type DeviceAuthResult struct {
 
 // UsageResult contains one account snapshot or an account-scoped provider error.
 type UsageResult struct {
-	FetchedAtMillis int64          `json:"fetched_at_epoch_millis,omitempty"`
-	RetryAtMillis   int64          `json:"retry_at_epoch_millis,omitempty"`
-	Source          string         `json:"source,omitempty"`
-	Account         Account        `json:"account"`
-	Snapshot        *UsageSnapshot `json:"snapshot,omitempty"`
-	Metrics         []Metric       `json:"metrics,omitempty"`
-	Cached          bool           `json:"cached"`
-	Error           string         `json:"error,omitempty"`
+	FetchedAtMillis int64 `json:"fetched_at_epoch_millis,omitempty"`
+	RetryAtMillis   int64 `json:"retry_at_epoch_millis,omitempty"`
+	// RateLimitedUntilMillis is set while the provider's own rate limit holds
+	// back every refresh, including a forced one.
+	RateLimitedUntilMillis int64          `json:"rate_limited_until_epoch_millis,omitempty"`
+	Source                 string         `json:"source,omitempty"`
+	Account                Account        `json:"account"`
+	Snapshot               *UsageSnapshot `json:"snapshot,omitempty"`
+	Metrics                []Metric       `json:"metrics,omitempty"`
+	Cached                 bool           `json:"cached"`
+	Error                  string         `json:"error,omitempty"`
 }
 
 // ResetCreditsResult contains reset-credit details for one account.
@@ -163,7 +166,12 @@ type cacheEntry struct {
 	ResetFetchedAt int64                         `json:"reset_fetched_at,omitempty"`
 	ProviderUsage  *providers.Usage              `json:"provider_usage,omitempty"`
 	NextFetchAt    int64                         `json:"next_fetch_at,omitempty"`
-	PlanCheckedAt  int64                         `json:"plan_checked_at,omitempty"`
+	// BackoffUntil is the part of NextFetchAt the provider asked for with an
+	// HTTP 429. Unlike the minimum interval, a forced refresh respects it.
+	BackoffUntil int64 `json:"backoff_until,omitempty"`
+	// ForcePaidUntil tracks the forced refresh allowance; see spendForce.
+	ForcePaidUntil int64 `json:"force_paid_until,omitempty"`
+	PlanCheckedAt  int64 `json:"plan_checked_at,omitempty"`
 }
 
 func (account storedAccount) public() Account {

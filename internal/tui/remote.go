@@ -2,13 +2,15 @@ package tui
 
 import (
 	"context"
+	"fmt"
+	"math"
 	"path/filepath"
 	"time"
 
 	"github.com/McMelonTV/check-usage/internal/providers/codexapi"
 	"github.com/McMelonTV/check-usage/internal/remote"
 	"github.com/McMelonTV/check-usage/internal/storage"
-	"github.com/McMelonTV/check-usage/internal/usage"
+	"github.com/McMelonTV/check-usage/usageapi"
 	tea "github.com/charmbracelet/bubbletea"
 )
 
@@ -25,17 +27,29 @@ func NewRemoteModel(connectionPath string, client *remote.Client) Model {
 		m.rows[i].Stale = true
 	}
 	m.initialized = len(m.rows) > 0
-	m.loader = func() ([]usage.Row, []storage.Account, storage.Settings, map[string]*codexapi.ResetCreditsPayload, error) {
-		results, err := client.Usage(context.Background(), "", true)
+	m.loader = func(force bool) dashboardLoadedMsg {
+		var results []usageapi.UsageResult
+		var notice string
+		var err error
+		if force {
+			var forced bool
+			results, forced, err = client.ForceUsage(context.Background())
+			notice = rateLimitNotice(results, time.Now())
+			if !forced {
+				notice = "Update the usage server to refresh on demand; it kept its minimum intervals."
+			}
+		} else {
+			results, err = client.Usage(context.Background(), "", true)
+		}
 		if err != nil {
-			return nil, nil, storage.Settings{}, nil, err
+			return dashboardLoadedMsg{err: err}
 		}
 		if err := remote.SaveDisplayCache(cachePath, client.Config.ServerID, results); err != nil {
-			return nil, nil, storage.Settings{}, nil, err
+			return dashboardLoadedMsg{err: err}
 		}
 		settings, err := storage.LoadSettings(prefsPath)
 		rows, accounts := remote.Rows(results)
-		return rows, accounts, settings, map[string]*codexapi.ResetCreditsPayload{}, err
+		return dashboardLoadedMsg{rows: rows, accounts: accounts, settings: settings, resetCache: map[string]*codexapi.ResetCreditsPayload{}, notice: notice, err: err}
 	}
 	m.resetLoader = func(accountID string) (*codexapi.ResetCreditsPayload, error) {
 		result, err := client.Resets(context.Background(), accountID)
@@ -46,6 +60,29 @@ func NewRemoteModel(connectionPath string, client *remote.Client) Model {
 	}
 	return m
 }
+
+// rateLimitNotice names the accounts a forced refresh could not read because
+// their provider is rate limiting, and when the first of them can be read again.
+func rateLimitNotice(results []usageapi.UsageResult, now time.Time) string {
+	var limited []usageapi.UsageResult
+	first := int64(math.MaxInt64)
+	for _, result := range results {
+		if result.RateLimitedUntilMillis > now.UnixMilli() {
+			limited = append(limited, result)
+			first = min(first, result.RateLimitedUntilMillis)
+		}
+	}
+	until := time.UnixMilli(first).Format("15:04:05")
+	switch len(limited) {
+	case 0:
+		return ""
+	case 1:
+		return limited[0].Account.Name + " is rate limited by its provider until " + until
+	default:
+		return fmt.Sprintf("%d accounts are rate limited by their providers, the first until %s", len(limited), until)
+	}
+}
+
 func RunRemote(connectionPath string, client *remote.Client) error {
 	program := tea.NewProgram(NewRemoteModel(connectionPath, client), tea.WithAltScreen(), tea.WithMouseCellMotion())
 	_, err := program.Run()

@@ -30,7 +30,7 @@ Every HTTP JSON-RPC request requires `"jsonrpc":"2.0"` and an `id`. Notification
 | `rpc.discover` | `{}` | Read: protocol version, server ID, network method names and device access |
 | `providers.list` | `{}` | Read: provider IDs, names and banked-reset capability |
 | `accounts.list` | `{}` | Read: public account array |
-| `usage.get` | `{"account":"optional id/name/email","refresh":true}` | Read: one result per selected account; omitting `account` selects all |
+| `usage.get` | `{"account":"optional id/name/email","refresh":true,"force":false}` | Read: one result per selected account; omitting `account` selects all |
 | `resets.get` | `{"account":"id/name/email","refresh":true}` | Read: available banked reset details |
 | `accounts.rename` | `{"account":"id/name/email","new_name":"..."}` | Write: mutation and public account |
 | `accounts.remove` | `{"account":"id/name/email"}` | Write: mutation and removed public account |
@@ -41,6 +41,8 @@ Read-only is the default. The explicit `write` capability permits only shared ac
 
 `refresh` defaults to `true`. With `false`, usage and reset reads use the server cache without provider network access or native CLI probes. With `true`, calls still respect minimum intervals and backoff. The server enforces at least 30 seconds between reads for Codex, OpenCode Go, DeepSeek, and Cursor; at least one minute for other standard providers; and at least five minutes for Claude and native Antigravity (plus `Retry-After`/5-minute backoff on HTTP 429). Overlapping usage requests for an account share the cache. Slow usage probes do not hold the account catalog lock, and up to four accounts refresh concurrently. `server serve` also refreshes every account at startup and hourly, under the same intervals and backoff.
 
+`usage.get` also accepts `force` (default `false`), meant for a refresh a person asked for. With `true` it overrides `refresh` and reads every selected account now, skipping the minimum intervals. It reuses readings under 10 seconds old and still waits out an HTTP 429 backoff. Each Claude account allows 3 forced reads in a row and then one every 3 minutes, across all devices; beyond that the call behaves like a normal refresh. Do not send it on a timer. Servers that predate it answer with error `-32602`; retry without it.
+
 Each `UsageResult` contains:
 
 - `account`: public identity and plan metadata.
@@ -48,6 +50,7 @@ Each `UsageResult` contains:
 - `snapshot`: optional usage windows and banked-reset summary.
 - `fetched_at_epoch_millis`: time of the last successful measurement, when known.
 - `retry_at_epoch_millis`: earliest next refresh, when set.
+- `rate_limited_until_epoch_millis`: end of the provider's HTTP 429 backoff, set only while it lasts. `force` does not skip it.
 - `source`: `native_cli`, `api`, or `api_fallback`, when known.
 - `cached`: whether cached measurements were used.
 - `error`: per-account failure, when present. Successful accounts remain in the same response. Provider diagnostics are replaced with recovery messages on the network transport.

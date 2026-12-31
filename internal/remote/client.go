@@ -226,6 +226,18 @@ func (client *Client) Info(ctx context.Context) (ServerInfo, error) {
 	}
 	return info, nil
 }
+
+// invalidParams is the JSON-RPC code for parameters the server does not know.
+const invalidParams = -32602
+
+// callError is a JSON-RPC error returned by the server.
+type callError struct {
+	code    int
+	message string
+}
+
+func (err *callError) Error() string { return err.message }
+
 func (client *Client) Call(ctx context.Context, method string, params any, target any) error {
 	input, err := json.Marshal(params)
 	if err != nil {
@@ -245,10 +257,11 @@ func (client *Client) Call(ctx context.Context, method string, params any, targe
 		return errors.New("invalid usage server RPC envelope")
 	}
 	if response.Error != nil {
-		if message, ok := response.Error.Data.(string); ok {
-			return errors.New(message)
+		message, ok := response.Error.Data.(string)
+		if !ok {
+			message = response.Error.Message
 		}
-		return errors.New(response.Error.Message)
+		return &callError{code: response.Error.Code, message: message}
 	}
 	if target != nil && json.Unmarshal(response.Result, target) != nil {
 		return errors.New("invalid usage server result")
@@ -264,6 +277,19 @@ func (client *Client) Usage(ctx context.Context, account string, refresh bool) (
 	var results []usageapi.UsageResult
 	err := client.Call(ctx, "usage.get", map[string]any{"account": account, "refresh": refresh}, &results)
 	return results, err
+}
+
+// ForceUsage refreshes every account now instead of waiting for the server's
+// minimum intervals. Servers that predate forced refreshes do a normal one, and
+// forced is false.
+func (client *Client) ForceUsage(ctx context.Context) (results []usageapi.UsageResult, forced bool, err error) {
+	err = client.Call(ctx, "usage.get", map[string]any{"force": true}, &results)
+	var rejected *callError
+	if errors.As(err, &rejected) && rejected.code == invalidParams {
+		results, err = client.Usage(ctx, "", true)
+		return results, false, err
+	}
+	return results, true, err
 }
 func (client *Client) Resets(ctx context.Context, account string) (usageapi.ResetCreditsResult, error) {
 	var result usageapi.ResetCreditsResult
