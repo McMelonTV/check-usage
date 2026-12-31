@@ -684,7 +684,8 @@ func TestResetSidebarCompactModeUsesSingleLineAccounts(t *testing.T) {
 		accounts: []storage.Account{{Name: "Personal", Provider: providers.Codex}},
 		settings: storage.Settings{CompactMode: true},
 	}
-	sidebar := ansi.Strip(m.renderResetSidebar(30, 20))
+	lines, _ := m.renderResetSidebar(30, 20)
+	sidebar := ansi.Strip(strings.Join(lines, "\n"))
 	if !strings.Contains(sidebar, "Personal · Codex") {
 		t.Fatalf("compact reset sidebar did not use one line:\n%s", sidebar)
 	}
