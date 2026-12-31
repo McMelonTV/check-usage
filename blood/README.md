@@ -8,6 +8,7 @@ The server, command line and terminal dashboard, written in [Blood](https://bloo
 | `providers` | Reads limits from each provider |
 | `server` | Accounts, devices, native CLIs, the HTTP server and the JSON-RPC interface |
 | `cli` | Commands, setup wizard, updater and dashboard |
+| `parity` | Compares this program with the Go version |
 
 ## Build
 
@@ -21,6 +22,16 @@ BLOOD_CPU=generic blood build check_usage.main -o check-usage
 ```
 
 Without `BLOOD_CPU=generic`, the program only starts on CPUs with AVX2.
+
+## Compare with the Go version
+
+```bash
+blood/parity/run.sh
+```
+
+This builds both programs and puts them through the same 620 cases: commands, sign-ins, the HTTP server, the setup wizard and the dashboard. It compares what they print, the requests they send and the files they save, and takes about four minutes. It needs Go, Blood and Podman. The providers are fakes inside a container without network access, so no account is touched.
+
+Run it after a change to either version. It fails on any difference that is not in `parity/known-differences.txt`. To run one group or case: `blood/parity/run.sh server "renew claude"`.
 
 ## Differences from the Go version
 

@@ -165,7 +165,7 @@ priv fn mise_args(tool: str, any_age: bool) -> Vec<str> {
     args
 }
 
-pub fn update_command(args: Vec<str>) needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Stop } {
+pub fn update_command(args: Vec<str>) needs { http.Client, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Stop } {
     let spec = Command { name: "check-usage update", to_output: true, help_status: 0, flags: [
         switch("check", "check if a newer release is available without installing"), text_flag("version", "", "install a specific release tag (default: latest)"),
         switch("force", "reinstall even if already on the target version, and replace a mise-managed binary in place instead of running mise"),
@@ -221,7 +221,9 @@ pub fn update_command(args: Vec<str>) needs { http.Client, std.sys.Clock, std.sy
     if (try std.sys.Fs.stat(path)) is .Ok(info) { mode = (info.mode.to_u32() & 0o777) | 0o111 }
     let file = std.sys.AtomicFile.create(path, mode) catch { std.sys.IoError { .. } => fail .Error("replace executable $path: cannot write to its folder") }
     let written = try file.write_all(program)
-    if written.is_err() { std.sys.AtomicFile.abort(move file); fail .Error("replace executable $path: cannot write it") }
+    // The mode above is only a request: a umask or the folder's access list can take bits away.
+    let kept = try { std.os.fchmod(std.sys.AtomicFile.borrow_fd(file).raw_fd(), mode)? }
+    if written.is_err() || kept.is_err() { std.sys.AtomicFile.abort(move file); fail .Error("replace executable $path: cannot write it") }
     std.sys.AtomicFile.commit_durable(move file, .Stable) catch { std.sys.IoError { .. } => fail .Error("replace executable $path: cannot move it into place") }
     say("Updated check-usage from $VERSION to $tag ($path).")
     if add_alias(path) { say("Created cu symlink -> check-usage.") }

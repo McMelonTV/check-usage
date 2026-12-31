@@ -4,11 +4,16 @@ namespace check_usage
 priv const UNIT: str = "check-usage.service"
 pub const BINARY_ENV: str = "CHECK_USAGE_SERVICE_BINARY"
 
-/// Runs a program and returns whether it succeeded, with what it printed.
-pub fn run(program: str, args: Vec<str>, seconds: u64) -> (bool, str) needs { std.sys.Process } {
+/// Runs a program and returns whether it succeeded, with everything it printed. For showing to the user.
+pub fn run(program: str, args: Vec<str>, seconds: u64) -> (bool, str) needs { std.sys.Process } { finish(program, args, seconds, .MergeStdout) }
+
+/// Like [[run]], but without what the program wrote to stderr. Tailscale puts warnings there, next to its JSON.
+pub fn ask(program: str, args: Vec<str>, seconds: u64) -> (bool, str) needs { std.sys.Process } { finish(program, args, seconds, .Null) }
+
+priv fn finish(program: str, args: Vec<str>, seconds: u64, move stderr: std.sys.Stream) -> (bool, str) needs { std.sys.Process } {
     let cmd = std.sys.command(program)
     cmd.args = args.clone()
-    cmd.stderr = .MergeStdout
+    cmd.stderr = stderr
     cmd.timeout_ns = seconds * 1_000_000_000
     match try std.sys.Process.run_status(cmd) {
         .Ok(o) => (o.status is .Code(0), o.stdout.trim())
@@ -56,7 +61,7 @@ pub fn tailnet_origin(status: str) -> str {
 
 pub fn serving_at(listen: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     if !installed("tailscale") { return "" }
-    let (ok, out) = run("tailscale", ["serve", "status", "--json"], 2)
+    let (ok, out) = ask("tailscale", ["serve", "status", "--json"], 2)
     if ok { serve_origin(out, listen) } else { "" }
 }
 
@@ -66,7 +71,7 @@ pub fn public_url(c: server.Config) -> str needs { std.sys.Env, std.sys.Fs, std.
     if !live.is_empty() { return live }
     if (try usage.validate_url(c.public_url)) is .Ok(u) { return u.clone() }
     if !installed("tailscale") { return "" }
-    let (ok, out) = run("tailscale", ["status", "--json"], 2)
+    let (ok, out) = ask("tailscale", ["status", "--json"], 2)
     if ok { tailnet_origin(out) } else { "" }
 }
 
@@ -76,7 +81,7 @@ pub fn expose(listen: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Proce
     if !ok { fail .Error("tailscale serve failed: ${if out.is_empty() { "it took too long; it may be waiting for you to enable HTTPS" } else { out }}") }
     let live = serving_at(listen)
     if !live.is_empty() { return live }
-    let (known, status) = run("tailscale", ["status", "--json"], 2)
+    let (known, status) = ask("tailscale", ["status", "--json"], 2)
     if known { tailnet_origin(status) } else { "" }
 }
 
@@ -172,13 +177,13 @@ pub fn install_service(config: str) -> str needs { std.sys.Env, std.sys.Fs, std.
 
 priv fn lingers(user: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     if !installed("loginctl") { return true }
-    let (ok, out) = run("loginctl", ["show-user", user.clone(), "--property=Linger", "--value"], 10)
+    let (ok, out) = ask("loginctl", ["show-user", user.clone(), "--property=Linger", "--value"], 10)
     ok && out == "yes"
 }
 
 priv fn user_name() -> str needs { std.sys.Env, std.sys.Process } {
     let set = (std.sys.Env.var("USER") ?? "").trim()
-    if set.is_empty() { run("id", ["-un"], 5).1 } else { set }
+    if set.is_empty() { ask("id", ["-un"], 5).1 } else { set }
 }
 
 /// Keeps the service running after logout. Returns advice when that could not be turned on.
@@ -197,7 +202,7 @@ pub fn sync_service(binary: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sy
     let new = unit_text(binary, config, path)
     if new != old { write_unit(new)? }
     if !run("systemctl", ["--user", "is-active", "--quiet", UNIT], 10).0 { return false }
-    let pid = run("systemctl", ["--user", "show", "--property=MainPID", "--value", UNIT], 10).1
+    let pid = ask("systemctl", ["--user", "show", "--property=MainPID", "--value", UNIT], 10).1
     if new == old && (pid.is_empty() || pid == "0" || same_file("/proc/$pid/exe", binary)) { return false }
     let (ok, out) = run("systemctl", ["--user", "restart", UNIT], 60)
     if !ok { fail .Error("systemctl --user restart $UNIT failed: $out") }
@@ -221,9 +226,12 @@ pub fn service_command(config: str, args: Vec<str>) needs { std.sys.Env, std.sys
             if !has_systemd() { fail .Error("systemctl is not installed on this host") }
             let user = user_name()
             if !user.is_empty() && !lingers(user) { warn("warning: user lingering is off, so systemd stops the server when you log out of this host.\n  Fix: sudo loginctl enable-linger $user\n") }
-            let (ok, out) = run("systemctl", ["--user", "status", "--no-pager", UNIT], 10)
-            say(out)
-            if !ok { fail .Status(1) }
+            let cmd = std.sys.command("systemctl")
+            cmd.args = ["--user", "status", "--no-pager", UNIT]
+            cmd.stdout = .Inherit
+            cmd.stderr = .Inherit
+            cmd.timeout_ns = 10_000_000_000
+            if !((try std.sys.Process.run_status(cmd)) is .Ok(o) && o.status is .Code(0)) { fail .Status(1) }
         }
         "uninstall" => {
             if !has_systemd() { fail .Error("systemctl is not installed on this host") }

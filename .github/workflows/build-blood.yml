@@ -34,7 +34,7 @@ jobs:
         include:
           # Ubuntu 22.04 keeps the required glibc at 2.35 or older.
           - { runner: ubuntu-22.04, target: linux-x64, archive: check-usage-linux-amd64 }
-          - { runner: ubuntu-22.04, target: linux-arm64, archive: check-usage-linux-arm64 }
+          - { runner: ubuntu-22.04-arm, target: linux-arm64, archive: check-usage-linux-arm64 }
           - { runner: macos-15, target: macos-arm64, archive: check-usage-macos-arm64 }
     defaults:
       run:
@@ -55,17 +55,25 @@ jobs:
           sudo apt-get install -y clang-19 lld-19
           echo /usr/lib/llvm-19/bin >> "$GITHUB_PATH"
 
-      - name: Install the arm64 cross toolchain
+      # setup-blood does not know Linux on arm64 yet. The installer it uses does, and checks the download.
+      - name: Install Blood for arm64
         if: matrix.target == 'linux-arm64'
-        run: sudo apt-get install -y gcc-aarch64-linux-gnu qemu-user
+        env:
+          BLOOD_COMMIT: c3b7430d145ebedb7248e0b92a86780d14c8c211 # v0.0.28
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/$BLOOD_COMMIT/tools/install/install.sh" -o "$RUNNER_TEMP/install.sh"
+          sh "$RUNNER_TEMP/install.sh" --root "$HOME/.blood" --version 0.0.28 --repo anomalyco/blood
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
       - name: Set up Blood
+        if: matrix.target != 'linux-arm64'
         uses: anomalyco/blood/.github/actions/setup-blood@c3b7430d145ebedb7248e0b92a86780d14c8c211 # v0.0.28
         with:
           working-directory: blood
 
       - name: Test
-        if: matrix.target != 'linux-arm64'
         run: |
           blood check --all-errors
           blood test
@@ -86,11 +94,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir run && tar -C run -xzf "dist/${{ matrix.archive }}.tar.gz"
-          if [[ "${{ matrix.target }}" == "linux-arm64" ]]; then
-            qemu-aarch64 -cpu cortex-a72 -L /usr/aarch64-linux-gnu run/check-usage version
-          else
-            run/cu version
-          fi
+          run/cu version
 
       - name: Check the required glibc
         if: runner.os == 'Linux'

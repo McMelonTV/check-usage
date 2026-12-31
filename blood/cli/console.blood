@@ -207,7 +207,7 @@ pub fn zone_names(now: i64) -> Map<i64, str> needs { std.sys.Clock, std.sys.Proc
     for month in 0..12i64 {
         let at = now + month * 2_600_000
         if out.contains(zone_offset(at)) { continue }
-        let (ok, name) = run("date", if std.os.target() is .MacOs { ["-r", std.text.show(at), "+%Z"] } else { ["-d", "@$at", "+%Z"] }, 5)
+        let (ok, name) = ask("date", if std.os.target() is .MacOs { ["-r", std.text.show(at), "+%Z"] } else { ["-d", "@$at", "+%Z"] }, 5)
         if ok { let _ = out.insert(zone_offset(at), name) }
     }
     out

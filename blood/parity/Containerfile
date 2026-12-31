@@ -1,0 +1,2 @@
+FROM docker.io/library/python:3.13-slim
+RUN apt-get update && apt-get install -y --no-install-recommends curl openssl procps tmux tzdata && rm -rf /var/lib/apt/lists/*

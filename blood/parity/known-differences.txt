@@ -1,0 +1,36 @@
+Differences between Go and Blood that are fine: the case, how many lines (or dashboard cells) differ, and why.
+A run fails when a case differs that is not listed, or by a different amount. "some" means the amount changes with the clock.
+
+commands: accounts damaged | 4 | error wording for invalid JSON
+commands: pairing | 2 | revoking a device that is already gone names the problem instead of the missing file
+commands: client 5 | 4 | network error wording
+dashboard: off | 70 | network error wording
+dashboard: r-resets-off | 70 | network error wording
+dashboard: resets-short | some | Go draws more lines than fit and loses the header
+dashboard: tiles-tiny | some | Go draws more lines than fit and loses the header
+network: http | 12 | Blood answers 404 to a percent-encoded spelling of a known path
+network: rpc | 2 | error wording for invalid JSON
+network: client | 2 | network error wording
+network: identity | 2 | Blood sends no Content-Type on a GET
+network: port taken | 2 | error wording
+network: local api | 2 | error wording for invalid JSON
+refresh: all at once | 2 | error wording for invalid JSON
+server: odd 22 cursor | 62 | Blood still shows usage when Cursor sends no usable billing date
+server: odd 23 cursor | 62 | Blood still shows usage when Cursor sends no usable billing date
+setup: setup no linger | 1 | Blood asks loginctl once more whether lingering is on
+setup: service linger fails | 1 | Blood asks loginctl once more whether lingering is on
+setup: first run | 2 | network error wording
+sign_in: browser ok | 3 | Blood adds a nosniff header to the sign-in page
+sign_in: browser cancel | 3 | Blood adds a nosniff header to the sign-in page
+sign_in: browser reauth | 3 | Blood adds a nosniff header to the sign-in page
+sign_in: native codex silent | 2 | timeout wording
+sign_in: native json slow | 2 | timeout wording
+sign_in: native json huge | 2 | error wording for too much output
+sign_in: update json bad | 2 | error wording for invalid JSON
+sign_in: update empty | 2 | error wording for a damaged archive
+sign_in: update traversal | 2 | error wording for a damaged archive
+sign_in: update link | 2 | error wording for a damaged archive
+sign_in: update damaged | 2 | error wording for a damaged archive
+sign_in: update downgraded | 2 | Blood refuses a redirect from HTTPS to HTTP
+sign_in: zz timeout api short | 2 | timeout wording
+sign_in: zz timeout login | 2 | timeout wording

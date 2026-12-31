@@ -197,12 +197,20 @@ priv fn read_api(v: Vault, mut a: Saved, mut e: Entry, mode: Mode, now: i64) -> 
     }
 }
 
+/// Readings from before the source was saved came from the CLI.
+priv fn from_native_cache(a: Saved, e: Entry, error: str) -> Got {
+    let g = from_cache(a, e, error)
+    if g.source.is_empty() { g.source = "native_cli" }
+    g
+}
+
 priv fn read_native(v: Vault, mut a: Saved, mut e: Entry, c: NativeConfig, mode: Mode, now: i64) -> Got needs { http.Client, Native } fails { providers.Fail } {
     if mode == .Cached || (mode == .Due && e.next_fetch_at > now) {
         if !has_reading(e) { fail .Other("native usage unavailable; wait for the next refresh or check the CLI on the server") }
-        return from_cache(a, e, e.native_error)
+        return from_native_cache(a, e, e.native_error)
     }
     let want_plan = a.provider == "antigravity" && plan_due(a.plan_type, e.plan_checked_at, now)
+    let earlier = e.clone()
     let read = try Native.fetch(c, want_plan)
     e.next_fetch_at = now + c.interval()
     if read is .Ok(r) {
@@ -232,8 +240,10 @@ priv fn read_native(v: Vault, mut a: Saved, mut e: Entry, c: NativeConfig, mode:
             e.native_error = "Native usage unavailable; check its login or adapter on the server."
             // Only an administrator can allow the saved API credentials as a fallback.
             if c.fallback && a.auth_data.kind != "native_cli" && a.provider != "antigravity" {
+                // The API has its own wait and its own last error, so it starts from what they were before this read.
                 let wait = e.next_fetch_at
-                e.next_fetch_at = 0
+                e.next_fetch_at = earlier.next_fetch_at
+                e.native_error = earlier.native_error.clone()
                 a.auth_data.native_cli = .None
                 let got = try read_api(v, mut a, mut e, mode, now)
                 a.auth_data.native_cli = .Some(c.clone())
@@ -243,11 +253,11 @@ priv fn read_native(v: Vault, mut a: Saved, mut e: Entry, c: NativeConfig, mode:
                     e.native_error = ""
                     return Got { source: "api_fallback", reading: g.reading.clone(), snapshot: g.snapshot.clone() }
                 }
-                e.native_error = "Native usage and API fallback unavailable; check this account on the server."
+                if !(got is .Ok(g) && g.error.is_empty()) { e.native_error = "Native usage and API fallback unavailable; check this account on the server." }
                 return (move got)?
             }
             if !has_reading(e) { fail f }
-            from_cache(a, e, f.message())
+            from_native_cache(a, e, f.message())
         }
     }
 }
