@@ -203,8 +203,8 @@ func TestGridShowsEveryLimit(t *testing.T) {
 	for _, want := range []string{
 		"5h 48%", "week 77%", // Two limits.
 		"week 35%", "month 80%", // Three limits.
-		"✦ Fable wk 22%",           // A model limit in a borrowed slot.
-		"no 5h limit", "month 16%", // Only a long limit.
+		"✦ Fable wk 22%",     // A model limit in a borrowed slot.
+		"month 16%",          // Only a long limit.
 		"5h -",               // No measurement yet.
 		"5h 100%", "blocked", // Held up by the weekly limit.
 		"$12.40", "Sign in required", "loading…", "stale", "2 resets",
@@ -428,8 +428,8 @@ func TestGridHandlesUnusualLimits(t *testing.T) {
 		{"balance and week", []providers.Metric{balance, gridMetric(weekly, 35, day, "")}, []string{"$12.40", "week 35%"}, []string{"$12.40", "35%", "━ week"}, true, true},
 		{"nearly empty", []providers.Metric{gridMetric(session, 0.4, time.Hour, "")}, []string{"5h <1%"}, []string{"<1%"}, true, true},
 		{"empty", []providers.Metric{gridMetric(session, 0, time.Hour, "")}, []string{"5h 0%"}, []string{"0%"}, true, false},
-		{"pools only", []providers.Metric{gridMetric(weekly, 0, day, "Fable weekly"), gridMetric(monthly, 71, day, "Opus weekly")}, []string{"no shared limit", "✦ Fable wk 0%", "✦ Opus wk 71%"}, []string{"✦ Fable weekly ─", "✦ Opus weekly ━"}, true, true},
-		{"empty pools only", []providers.Metric{gridMetric(weekly, 0, day, "Fable weekly")}, []string{"no shared limit"}, []string{"none ready"}, true, false},
+		{"pools only", []providers.Metric{gridMetric(weekly, 0, day, "Fable weekly"), gridMetric(monthly, 71, day, "Opus weekly")}, []string{"✦ Fable wk 0%", "✦ Opus wk 71%"}, []string{"✦ Fable weekly ─", "✦ Opus weekly ━"}, true, true},
+		{"empty pools only", []providers.Metric{gridMetric(weekly, 0, day, "Fable weekly")}, []string{"0 of 1 ready"}, []string{"none ready"}, true, false},
 		{"pool gone, account fine", []providers.Metric{gridMetric(session, 80, time.Hour, ""), gridMetric(weekly, 0, day, "Fable weekly")}, []string{"5h 80%"}, []string{"80%"}, true, true},
 		{"months ahead", []providers.Metric{gridMetric(monthly, 35, 364*day+23*time.Hour, "")}, []string{"364d"}, []string{"35%   364d"}, true, true},
 	} {
@@ -508,10 +508,10 @@ func TestTilesOrderWindowsWithoutGaps(t *testing.T) {
 		"in order":     {[]providers.Metric{session, week, month, pool}, []string{"5h 33%", "week 48%", "month 90%", "Fable wk 22%"}},
 		"out of order": {[]providers.Metric{pool, month, week, session}, []string{"5h 33%", "week 48%", "month 90%", "Fable wk 22%"}},
 		"no week":      {[]providers.Metric{session, month}, []string{"5h 33%", "month 90%"}},
-		"only a month": {[]providers.Metric{month}, []string{"no 5h limit", "month 90%"}},
+		"only a month": {[]providers.Metric{month}, []string{"Acme", "month 90%"}},
 	} {
 		m := gridTestModel(storage.LayoutTiles)
-		m.rows = []usage.Row{gridRow("Claude", providers.Claude, tt.metrics...)}
+		m.rows = []usage.Row{gridRow("Acme", providers.Claude, tt.metrics...)}
 		lines, first := strings.Split(gridText(t, m), "\n"), 0
 		for i, want := range tt.want {
 			at := slices.IndexFunc(lines, func(line string) bool { return strings.Contains(line, want) })
@@ -551,5 +551,29 @@ func TestCardDotShowsWhetherAnythingIsReady(t *testing.T) {
 		if !found {
 			t.Error("card has no dot")
 		}
+	}
+}
+
+func TestTilesWithoutSessionTakeNoExtraSpace(t *testing.T) {
+	m := gridTestModel(storage.LayoutTiles)
+	month := gridRow("Monthly", providers.Claude, gridMetric(providers.MonthlySlot, 90, 480*time.Hour, ""))
+	both := gridRow("Both", providers.Claude, gridMetric(providers.SessionSlot, 33, time.Hour, ""), gridMetric(providers.WeeklySlot, 48, 48*time.Hour, ""))
+	height := func(rows ...usage.Row) int {
+		m.rows = rows
+		return m.tileArea(m.gridGroups(), tuiContentWidth(m.width), time.Now()).height
+	}
+	if got := height(month); got != 4 { // Heading, name, line, caption.
+		t.Errorf("a monthly account alone takes %d rows, want 4", got)
+	}
+	if got, want := height(both, month), height(both); got != want {
+		t.Errorf("a monthly account grows its row of tiles from %d to %d", want, got)
+	}
+	// Next to a tile, its line stays level with the others.
+	lines := strings.Split(gridText(t, m), "\n")
+	at := slices.IndexFunc(lines, func(line string) bool { return strings.Contains(line, "week 48%") })
+	m.rows = []usage.Row{both, month}
+	lines = strings.Split(gridText(t, m), "\n")
+	if at < 0 || !strings.Contains(lines[at], "month 90%") || !strings.Contains(lines[at-2], "Monthly") {
+		t.Errorf("limits are not level:\n%s", strings.Join(lines, "\n"))
 	}
 }

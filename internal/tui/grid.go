@@ -29,6 +29,7 @@ import (
 
 const (
 	tileMinWidth = 22
+	tileHeight   = 3
 	cardMinWidth = 48
 	gridGap      = 2
 
@@ -525,23 +526,29 @@ func (m Model) tileArea(groups []gridGroup, width int, now time.Time) gridArea {
 		}
 	}
 	area := gridArea{}
+	lines := make([]int, len(strips)) // Where the lines of each row of tiles start.
 	for i, s := range strips {
-		extra := 0
+		// A row without any tiles only needs one line for the names.
+		body, extra := 1, 0
 		for _, group := range s.groups {
 			for _, lane := range group.lanes {
+				if lane.tiled() {
+					body = tileHeight
+				}
 				extra = max(extra, lane.tileCaptions())
 			}
 		}
 		if i > 0 {
 			area.height++ // A blank row between rows of tiles.
 		}
-		// Heading, three rows of tile, then its lines and captions.
+		// Heading, tiles or names, then the lines and captions.
 		top := area.height
-		area.height += 4 + extra
+		area.height += 1 + body + extra
 		area.blocks = append(area.blocks, [2]int{top, area.height})
+		lines[i] = top + 1 + body
 		for _, group := range s.groups {
 			for _, lane := range group.lanes {
-				area.hits = append(area.hits, gridHit{y: top, height: 4 + extra, row: lane.row})
+				area.hits = append(area.hits, gridHit{y: top, height: 1 + body + extra, row: lane.row})
 			}
 		}
 	}
@@ -556,7 +563,7 @@ func (m Model) tileArea(groups []gridGroup, width int, now time.Time) gridArea {
 					c.put(x+groupWidth-rule, y, strings.Repeat("─", rule), cellStyle{fg: borderColor})
 				}
 				for _, lane := range group.lanes {
-					m.paintTile(c, x, y+1, tileWidth, lane, now)
+					m.paintTile(c, x, lines[i], tileWidth, lane, now)
 					x += tileWidth + gridGap
 				}
 			}
@@ -592,12 +599,18 @@ func (l gridLane) tileCaptions() int {
 	return rows
 }
 
-func (m Model) paintTile(c *canvas, x, y, width int, lane gridLane, now time.Time) {
-	// A lane without a 5-hour limit has no tile, only its lines: an unfilled
-	// tile would read as a used-up limit.
-	pad, tiled := 0, lane.session != nil || lane.message != "" || lane.balance != ""
-	if tiled {
-		pad = 1
+// tiled reports whether a lane has a tile. One with only longer limits does
+// not: an unfilled tile would read as a used-up 5-hour limit.
+func (l gridLane) tiled() bool {
+	return l.session != nil || l.message != "" || l.balance != ""
+}
+
+// paintTile draws a lane whose lines start at row lines, with its tile, or just
+// its name, directly above them.
+func (m Model) paintTile(c *canvas, x, lines, width int, lane gridLane, now time.Time) {
+	pad, y, nameAt := 0, lines-tileHeight, lines-1
+	if lane.tiled() {
+		pad, nameAt = 1, y+1
 		filled := 0
 		var fill lipgloss.TerminalColor
 		if lane.session != nil {
@@ -622,20 +635,14 @@ func (m Model) paintTile(c *canvas, x, y, width int, lane gridLane, now time.Tim
 	}
 	nameStyle := laneNameStyle(lane)
 	nameStyle.bold = true
-	putEnds(c, x+pad, y+1, inner, lane.name, nameStyle, badge, badgeStyle)
+	putEnds(c, x+pad, nameAt, inner, lane.name, nameStyle, badge, badgeStyle)
 
 	switch {
 	case lane.message != "":
 		c.put(x+pad, y+2, ansi.Truncate(lane.message, inner, "…"), m.messageStyle(lane))
 	case lane.session == nil && lane.balance != "":
 		c.put(x+pad, y+2, ansi.Truncate(lane.balance, inner, "…"), cellStyle{fg: textColor})
-	case lane.session == nil:
-		note := "no 5h limit"
-		if !slices.ContainsFunc(lane.long, func(w gridWindow) bool { return !w.scoped }) {
-			note = "no shared limit"
-		}
-		c.put(x+pad, y+2, note, cellStyle{fg: mutedColor})
-	default:
+	case lane.session != nil:
 		w := *lane.session
 		style := cellStyle{fg: textColor, bold: true}
 		note, noteStyle := m.resetText(w.metric.ResetAt, w.used(), now), cellStyle{fg: textColor}
@@ -648,15 +655,15 @@ func (m Model) paintTile(c *canvas, x, y, width int, lane gridLane, now time.Tim
 	}
 
 	for i, w := range lane.tileLines() {
-		m.paintCutLine(c, x, y+3+2*i, width, w, lane.stale)
+		m.paintCutLine(c, x, lines+2*i, width, w, lane.stale)
 		percent := m.percentText(w)
 		note := m.resetText(w.metric.ResetAt, w.used(), now)
 		label := ansi.Truncate(shortScope.Replace(w.label), max(1, inner-lipgloss.Width(percent)-lipgloss.Width(note)-2), "…")
-		putEnds(c, x+pad, y+4+2*i, inner, label, m.labelStyle(w), note, longResetStyle(w))
-		c.put(x+pad+lipgloss.Width(label)+1, y+4+2*i, percent, m.percentStyle(w, lane.stale))
+		putEnds(c, x+pad, lines+1+2*i, inner, label, m.labelStyle(w), note, longResetStyle(w))
+		c.put(x+pad+lipgloss.Width(label)+1, lines+1+2*i, percent, m.percentStyle(w, lane.stale))
 	}
 	if lane.session != nil && lane.balance != "" {
-		putEnds(c, x+pad, y+3+2*len(lane.long), inner, lane.about, cellStyle{fg: mutedColor}, ansi.Truncate(lane.balance, inner, "…"), cellStyle{fg: textColor})
+		putEnds(c, x+pad, lines+2*len(lane.long), inner, lane.about, cellStyle{fg: mutedColor}, ansi.Truncate(lane.balance, inner, "…"), cellStyle{fg: textColor})
 	}
 }
 
