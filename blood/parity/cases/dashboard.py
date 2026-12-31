@@ -89,6 +89,8 @@ def run(number, name, size, keys, settings=None, limited=0, old=False, first_wai
     for which in BINS:
         screen = tmux('capture-pane', '-e', '-t', f'={which}:', '-p')
         screen = re.sub(r'updated [0-9:]{8}', 'updated 00:00:00', screen)
+        # Network errors are worded differently, up to the end of the line.
+        screen = re.sub(r'(cannot reach usage server: ).*', r'\1...', screen)
         # The spinners do not start in the same millisecond.
         screens[which] = re.sub('[◜◝◞◟◠◡]', '◜', screen)
         try:
@@ -141,6 +143,28 @@ case(
     'Tab Left Tab Enter Down Enter Down Right*2 Down Space Down ] Down [ Down Right Down Left Down Enter Down Enter Down Enter',
 )
 case('settings-short', '124x20', 'Tab Left Tab Down*10')
+
+# Terminals too short for everything: what gives way, and what stays.
+for size in ('110x12', '110x13', '110x14', '110x16', '124x20'):
+    for name, keys, options in (
+        ('list', 'Down*3', {}),
+        ('list-notice', 'Down*3 d', {}),
+        ('list-offline', 'off r wait2 Down*3', {}),
+        ('list-compact', 'Down*3', dict(settings=dict(compact_mode=True))),
+        ('rename', 'e text:abc', {}),
+        ('rename-notice', 'e BSpace*26 Enter', {}),
+        ('resets', 'Tab Right wait1 Tab Down Enter wait1', {}),
+        ('resets-claim', 'Tab Right wait1 Tab Down Enter wait1 Down*2 Enter', {}),
+        ('resets-offline', 'Tab Right wait1 Tab Down Enter wait1 off r wait2', {}),
+        ('resets-compact', 'Tab Right wait1 Tab Down*3 Enter wait1', dict(settings=dict(compact_mode=True))),
+        ('settings', 'Tab Left Tab Down*9', {}),
+        ('tiles', '', dict(settings=dict(usage_layout='tiles', **LAB))),
+        ('cards', '', dict(settings=dict(usage_layout='cards', **LAB))),
+    ):
+        case(f'short {name} {size}', size, keys, **options)
+case('short click account', '110x14', 'Down*5 click:10,8 wait1')
+case('short click reset', '110x18', 'Tab Right wait1 Tab Down Enter wait1 Down*2 click:60,12')
+case('short click reset account', '110x18', 'Tab Right wait1 Tab Down*3 wait1 click:10,8 wait1')
 
 case('click-tab', '124x40', 'click:17,3 wait1')
 case('click-settings', '124x40', 'click:26,3 click:119,8 click:10,6 click:113,11')

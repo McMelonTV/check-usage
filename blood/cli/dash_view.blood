@@ -166,9 +166,10 @@ priv fn mark(mut l: Line, chosen: bool, quiet: bool, k: Inks) -> tui.Style {
 }
 
 /// All lines of one account.
-priv fn account_lines(d: Dash, at: u64, width: u64, k: Inks) -> Vec<Line> needs { std.sys.Clock } {
+priv fn account_lines(d: Dash, at: u64, width: u64, compact: bool, k: Inks) -> Vec<Line> needs { std.sys.Clock } {
     let row = d.rows[at].clone()
     let s = d.settings.clone()
+    s.compact_mode = compact
     let now = d.now()
     let name_w = std.num.clamp(width / 7, 16u64, 22u64)
     let each = (width - name_w - 11 - 10 - 10 - 8) / 3
@@ -254,6 +255,14 @@ priv fn note_style(note: str, k: Inks) -> tui.Style {
     if low.contains("couldn’t") || low.contains("failed") || low.contains("again") { strong(k.error) } else { strong(k.accent) }
 }
 
+/// The first `count` lines.
+priv fn first(move all: Vec<Line>, count: u64) -> Vec<Line> {
+    let out: Vec<Line> = []
+    let n: u64 = 0
+    for l in move all { if n < count { out.push(l) }; n += 1 }
+    out
+}
+
 priv fn blank(mut out: Vec<Line>) { out.push(Line {}) }
 
 priv fn showing(mut out: Vec<Line>, start: u64, end: u64, total: u64, k: Inks) {
@@ -273,6 +282,7 @@ priv fn framed(mut out: Vec<Line>, inner: Vec<Line>, width: u64, k: Inks) {
     out.push(one("╰${"─".repeat(width - 2)}╯", fg(k.border)))
 }
 
+/// The accounts that fit `room` lines, below the column names.
 priv fn list_lines(d: Dash, width: u64, room: u64, k: Inks) -> Vec<Line> needs { std.sys.Clock } {
     let out: Vec<Line> = []
     let head = Line {}
@@ -285,39 +295,51 @@ priv fn list_lines(d: Dash, width: u64, room: u64, k: Inks) -> Vec<Line> needs {
     head.cell("PLAN", 11, title)
     for slot in usage.SLOTS { head.cell(slot.label(), each + 1, title) }
     head.cell("RESETS", 10, title)
+    // Room for blank lines around the column names, next to at least one account and the scroll hint.
+    let spaced = room >= 5
+    if spaced { blank(mut out) }
     out.push(head)
-    blank(mut out)
+    if spaced { blank(mut out) }
+    let list = std.num.max(1u64, less_than(room, if spaced { 3 } else { 1 }))
     let blocks: Vec<Vec<Line>> = []
     let heights: Vec<u64> = []
     let total: u64 = 0
-    for i in 0..d.rows.len() { let b = account_lines(d, i, width, k); heights.push(b.len()); total += b.len(); blocks.push(b) }
-    let below: u64 = if d.editing { if d.notice.is_empty() { 8 } else { 10 } } else if d.notice.is_empty() { 0 } else { 2 }
-    let list = if room > 4 + below { room - 4 - below } else { 1u64 }
-    if total > list && list > 1 { list -= 1 }
+    let most = if d.rows.len() > 1 { std.num.max(1u64, less_than(list, 1)) } else { list }
+    let compact = d.settings.compact_mode
+    for i in 0..d.rows.len() { blocks.push(account_lines(d, i, width, compact, k)) }
+    // When the tallest account does not fit, every row turns compact, with the reset times next to the bars.
+    let tallest: u64 = 0
+    for b in blocks { tallest = std.num.max(tallest, b.len()) }
+    if !compact && tallest > most {
+        blocks = []
+        for i in 0..d.rows.len() { blocks.push(account_lines(d, i, width, true, k)) }
+    }
+    for b in blocks { heights.push(b.len()); total += b.len() }
+    if total > list { list = std.num.max(1u64, less_than(list, 1)) }
     let (start, end) = visible(heights, d.cursors[0], list)
     let at: u64 = 0
     for b in move blocks { if at >= start && at < end { for l in move b { out.push(l) } }; at += 1 }
+    // An account with many limits can still be too tall; the hint stays.
+    if start > 0 || end < d.rows.len() { out = first(move out, std.num.max(1u64, less_than(room, 1))) }
     showing(mut out, start, end, d.rows.len(), k)
     out
 }
 
 priv fn usage_tab(d: Dash, width: u64, room: u64, k: Inks) -> Vec<Line> needs { std.sys.Clock } {
     let out: Vec<Line> = []
-    blank(mut out)
     if d.rows.is_empty() {
+        blank(mut out)
         let inner: Vec<Line> = [one("No accounts yet", strong(k.text)), one("Press a to choose a provider.", fg(k.muted))]
         if !d.notice.is_empty() { blank(mut inner); for l in wrapped(d.notice, width - 6) { inner.push(one(l, fg(k.muted))) } }
         framed(mut out, inner, width - 2, k)
         for l in mut out { l.hit = .Some(.AskAdd) }
         return out
     }
-    if d.grid(k) is .Some(g) {
-        out = []
-        for l in move g.lines { out.push(l) }
-    } else { for l in move list_lines(d, width, room, k) { out.push(l) } }
+    let below: Vec<Line> = []
     if d.editing {
-        blank(mut out)
-        let inner: Vec<Line> = [one("Rename account", strong(k.text)), Line {}]
+        let inner: Vec<Line> = [one("Rename account", strong(k.text))]
+        let tight = room < 9
+        if !tight { blank(mut inner) }
         let l = one("> ", strong(k.accent))
         let text = d.editor.text()
         let caret = d.editor.caret()
@@ -333,14 +355,20 @@ priv fn usage_tab(d: Dash, width: u64, room: u64, k: Inks) -> Vec<Line> needs { 
             l.spans[1].text = rest
         }
         inner.push(l)
-        blank(mut inner)
-        if !d.notice.is_empty() { inner.push(one(d.notice, note_style(d.notice, k))); blank(mut inner) }
+        if !tight { blank(mut inner) }
+        if !d.notice.is_empty() { inner.push(one(d.notice, note_style(d.notice, k))); if !tight { blank(mut inner) } }
         inner.push(one("Enter save · Esc cancel", fg(k.muted)))
-        framed(mut out, inner, width - 2, k)
-    } else if !d.notice.is_empty() {
+        framed(mut below, inner, width - 2, k)
+    } else if !d.notice.is_empty() { below.push(one(ui.tokens.fit(d.notice, width, .Right), note_style(d.notice, k))) }
+    // On a short terminal the list gives way to what the user is doing.
+    let taken = if below.is_empty() { 0u64 } else { below.len() + 1 }
+    let all = if d.grid(k) is .Some(g) { g.lines } else { list_lines(d, width, std.num.max(1u64, less_than(room, taken)), k) }
+    if below.is_empty() { return all }
+    if room > taken {
+        for l in move first(move all, room - taken) { out.push(l) }
         blank(mut out)
-        out.push(one(ui.tokens.fit(d.notice, width, .Right), note_style(d.notice, k)))
     }
+    for l in move below { out.push(l) }
     out
 }
 
@@ -388,8 +416,18 @@ priv fn credit_lines(d: Dash, width: u64, room: u64, k: Inks) -> Vec<Line> needs
     if c.total_earned_count is .Some(n) { l.put(" · $n earned", fg(k.muted)) }
     out.push(l)
     blank(mut out)
-    if c.credits.is_empty() { out.push(one("No banked resets found.", fg(k.muted))); return out }
-    let (start, end) = around(c.credits.len(), d.credit, (less_than(room, out.len()) + 1) / 3)
+    // The question whether to claim a reset has to stay visible.
+    let space = if d.notice.is_empty() { room } else { less_than(room, 1) }
+    // On a short terminal the chosen reset matters more than what is above it.
+    if space < out.len() + 2 {
+        let kept: Vec<Line> = []
+        for l in move out { if !l.spans.is_empty() { kept.push(l) } }
+        let drop = less_than(kept.len() + 2, space)
+        out = []
+        let n: u64 = 0
+        for l in move kept { if n >= drop { out.push(l) }; n += 1 }
+    }
+    let (start, end) = around(c.credits.len(), d.credit, (less_than(space + 1, out.len())) / 3)
     for i in start..end {
         let x = c.credits[i].clone()
         let head = Line {}
@@ -403,9 +441,10 @@ priv fn credit_lines(d: Dash, width: u64, room: u64, k: Inks) -> Vec<Line> needs
         let when = one(ui.tokens.fit("  gained ${day(d, x.granted_at)} · expires ${day(d, x.expires_at)}$left", width - 2, .Right), fg(k.muted))
         when.hit = .Some(.PickCredit(i))
         out.push(when)
-        blank(mut out)
+        out.push(Line { hit: .Some(.PickCredit(i)) })
     }
-    if !d.notice.is_empty() { out.push(one(ui.tokens.fit(d.notice, width, .Right), note_style(d.notice, k))) }
+    if c.credits.is_empty() { out.push(one("No banked resets found.", fg(k.muted))) }
+    if !d.notice.is_empty() { out = first(move out, space); out.push(one(ui.tokens.fit(d.notice, width, .Right), note_style(d.notice, k))) }
     out
 }
 
@@ -418,10 +457,13 @@ priv fn resets_tab(d: Dash, width: u64, room: u64, k: Inks) -> Vec<Line> needs {
         return out
     }
     let side_w: u64 = 24
+    // The two columns start below a blank line.
+    let pane = std.num.max(1u64, less_than(room, 1))
     let side: Vec<Line> = []
-    side.push(one("Accounts", strong(k.text)))
-    blank(mut side)
-    let (start, end) = around(accounts.len(), d.cursors[1], less_than(room, 2) / (if d.settings.compact_mode { 1u64 } else { 3 }))
+    if pane >= 4 { side.push(one("Accounts", strong(k.text))); blank(mut side) }
+    // The last account does not need the blank line below it.
+    let fits = if d.settings.compact_mode { less_than(pane, side.len()) } else { less_than(pane + 1, side.len()) / 3 }
+    let (start, end) = around(accounts.len(), d.cursors[1], fits)
     for i in start..end {
         let l = Line { hit: .Some(.Pick(i)) }
         let style = mark(mut l, i == d.cursors[1], d.on_tabs || d.on_credits, k)
@@ -435,18 +477,21 @@ priv fn resets_tab(d: Dash, width: u64, room: u64, k: Inks) -> Vec<Line> needs {
         let p = one("  ${accounts[i].provider}", fg(k.muted))
         p.hit = .Some(.Pick(i))
         side.push(p)
-        blank(mut side)
+        side.push(Line { hit: .Some(.Pick(i)) })
     }
-    let main = credit_lines(d, width - side_w - 2, room - 1, k)
+    side = first(move side, pane)
+    let main = first(credit_lines(d, width - side_w - 2, pane, k), pane)
     for i in 0..std.num.max(side.len(), main.len()) {
+        // Each column can be clicked over its full width.
         let l = Line {}
-        let right = Line {}
-        if i < main.len() { for x in main[i].spans { right.put(x.text, x.style) }; right.hit = main[i].hit.clone() }
-        if i < side.len() { for x in side[i].spans { l.spans.push(Span { text: x.text.clone(), style: x.style, hit: side[i].hit.clone() }) }; l.width = side[i].width }
-        l.pad(side_w)
-        l.put("│ ", fg(k.border))
-        for x in right.spans { l.spans.push(Span { text: x.text.clone(), style: x.style, hit: right.hit.clone() }) }
-        l.width += right.width
+        let left: Option<Msg> = if i < side.len() { side[i].hit.clone() } else { .None }
+        let right: Option<Msg> = if i < main.len() { main[i].hit.clone() } else { .None }
+        if i < side.len() { for x in side[i].spans { l.spans.push(Span { text: x.text.clone(), style: x.style, hit: left.clone() }) }; l.width = side[i].width }
+        if l.width < side_w { l.spans.push(Span { text: " ".repeat(side_w - l.width), style: tui.Style {}, hit: left.clone() }); l.width = side_w }
+        l.spans.push(Span { text: "│ ", style: fg(k.border), hit: right.clone() })
+        l.width += 2
+        if i < main.len() { for x in main[i].spans { l.spans.push(Span { text: x.text.clone(), style: x.style, hit: right.clone() }) }; l.width += main[i].width }
+        if l.width < width { l.spans.push(Span { text: " ".repeat(width - l.width), style: tui.Style {}, hit: right.clone() }); l.width = width }
         out.push(l)
     }
     out
@@ -473,7 +518,7 @@ pub fn settings_range(chosen: u64, room: u64) -> (u64, u64) {
 priv fn settings_tab(d: Dash, width: u64, room: u64, k: Inks) -> Vec<Line> {
     let out: Vec<Line> = []
     blank(mut out)
-    let (start, end) = settings_range(d.cursors[2], if room > 4 { room - 4 } else { 2u64 })
+    let (start, end) = settings_range(d.cursors[2], if room > 3 { room - 3 } else { 2u64 })
     for i in start..end {
         if i == usage.LAB_START {
             if i > start { blank(mut out) }
@@ -596,9 +641,10 @@ pub fn screen(d: Dash, width: u64, rows: u64, k: Inks) -> Vec<Line> needs { std.
             blank(mut b)
             b.push(one(ui.tokens.fit("Refresh failed · ${ui.tokens.fit(d.error, width - 22, .Right)} · showing last update", width, .Right), strong(k.error)))
         }
-        let left = room - b.len()
+        // The last line above the footer stays free.
+        let left = std.num.max(1u64, less_than(room, b.len() + 1))
         let tab = match d.tab { .Usage => usage_tab(d, width, left, k), .Resets => resets_tab(d, width, left, k), .Settings => settings_tab(d, width, left, k) }
-        for l in move tab { b.push(l) }
+        for l in move first(move tab, left) { b.push(l) }
         b
     }
     let n: u64 = 0
