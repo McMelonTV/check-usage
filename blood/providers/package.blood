@@ -1,0 +1,9 @@
+/// Reads usage from every provider's API, and signs in to the ones that need it.
+Package {
+    name: "providers"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "usage", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

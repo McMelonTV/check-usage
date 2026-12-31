@@ -1,0 +1,7 @@
+namespace check_usage
+
+/// The release workflow replaces both values.
+pub const VERSION: str = "dev"
+pub const COMMIT: str = ""
+
+pub fn version_text() -> str { if COMMIT.is_empty() { "check-usage $VERSION" } else { "check-usage $VERSION (${COMMIT[0..std.num.min(7, COMMIT.len())]})" } }

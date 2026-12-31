@@ -1,0 +1,97 @@
+namespace check_usage
+
+/// The first lines of the help text, naming this program the way it was started.
+priv fn root_intro() -> str needs { std.sys.Env } {
+    let me = if std.sys.Env.arg0_bytes() is .Some(b) { b.to_str() ?? "check-usage" } else { "check-usage" }
+    "${HEADER}Usage:$RESET
+  $me [flags]
+  $me connect [--url <server HTTPS origin>] [flags]
+  $me server [--config path] <setup|serve|pair|devices|accounts|service|init|api> [flags]
+  $me accounts [flags] <list|rename|remove> [arguments]
+  $me resets [flags] <account name/email/id>
+  $me api [flags] <method> [params-json|-]
+  $me update [--check] [--version tag] [--force]
+  $me version
+
+${HEADER}Subcommands:$RESET
+  connect   pair this device with a usage server (accepts a pairing link or URL + code)
+  server    run the setup wizard, serve usage, pair devices, or administer accounts locally
+  accounts  list, rename, or remove shared server accounts
+  resets    show banked reset details for one account
+  api       call the authenticated server JSON-RPC interface
+  update    update check-usage (and its cu alias) from GitHub Releases
+  version   print the installed check-usage version
+
+${HEADER}Flags:$RESET"
+}
+
+priv fn show_usage(args: Vec<str>)
+    needs { http.Client, std.os.ExitCleanup, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys }
+    fails { Stop } {
+    let spec = Command {
+        name: "check-usage", intro: root_intro(), to_output: true, help_status: 0
+        flags: [
+            text_flag("connection-file", usage.default_connection_path(), "device server connection file"), whole_flag("timeout", 120, "server request timeout in seconds"),
+            switch("plain", "print the non-interactive usage table"), switch("version", "print the installed version and exit"),
+        ]
+    }
+    let a = spec.parse(args)?
+    if !a.rest.is_empty() { spec.show(); fail .Status(2) }
+    if a.on("version") { say(version_text()); return }
+    let path = a.get("connection-file")
+    let screen = !a.on("plain") && interactive() && std.sys.Stdio.is_tty(1)
+    let found = try client(path)
+    if found.is_err() && screen && !(std.sys.Fs.exists(path) ?? true) {
+        warn("Not connected to a usage server yet.\nRun `check-usage server pair` on your homelab (or `check-usage server setup` to set up a server here).\n")
+        found = .Ok(connect_from(path, "", "", true)?)
+    }
+    let c = (move found)?
+    let seconds = a.whole("timeout")
+    if screen { dashboard(c, path, seconds)?; return }
+    defer std.sys.Stdio.write_out(RESET) ?? ()
+    print_usage(usage.rows_from(or_stop(try usage.fetch_usage(c, true, seconds))?, server.now_seconds() * 1000), server.now_seconds())
+}
+
+priv fn version_command(args: Vec<str>) needs { std.sys.Stdio } fails { Stop } {
+    let spec = Command { name: "check-usage version", to_output: true, help_status: 0 }
+    if !spec.parse(args)?.rest.is_empty() { spec.show(); fail .Status(2) }
+    say(version_text())
+}
+
+priv fn dispatch(args: Vec<str>)
+    needs {
+        http.Client, server.Native, std.os.ExitCleanup, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process
+        std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.Tty, std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys
+    }
+    fails { Stop } {
+    let kind = args.get_cloned(0) ?? ""
+    let rest = if args.is_empty() { [] } else { args.slice(1, args.len()) }
+    match kind {
+        "server" => server_command(rest)?
+        "connect" => connect_command(rest)?
+        "accounts" => device_accounts_command(rest)?
+        "resets" => resets_command(rest)?
+        "api" => device_api_command(rest)?
+        "update" => update_command(rest)?
+        "version" => version_command(rest)?
+        _ => show_usage(args)?
+    }
+}
+
+pub fn main() -> u8 {
+    let net = http.ClientReactorConfig { allow_http: true, allow_private_ips: true }
+    provide {
+        std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, pty.PtySys
+        http.DnsLookup, http.Client.Reactor(net), terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys
+    } {
+        std.sys.Process.ignore_sigpipe()
+        provide { server.Native.Live(server.environment()) } {
+            try { dispatch(std.os.args())?; 0 } catch {
+                Stop.Status(code) => code
+                Stop.Error(message) => { warn("error: $message"); 1 }
+                Stop.Bad(message) => { warn("error: $message"); 2 }
+                Stop.Usage(message) => { warn(message); 2 }
+            }
+        }
+    }
+}

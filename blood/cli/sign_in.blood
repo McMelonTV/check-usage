@@ -1,0 +1,200 @@
+/// Browser sign-ins, run on the server itself.
+namespace check_usage
+
+priv const CODEX_PORT: u16 = 1_455
+priv const DONE_PAGE: str = "<!doctype html><html><body><h1>Login successful</h1><p>You can close this tab.</p></body></html>"
+
+priv fn is_set(name: str) -> bool needs { std.sys.Env } { !(std.sys.Env.var(name) ?? "").is_empty() }
+
+/// Whether this session has no screen to open a browser on.
+priv fn headless() -> bool needs { std.sys.Env } {
+    if is_set("SSH_CONNECTION") || is_set("SSH_TTY") || is_set("SSH_CLIENT") { return true }
+    !(std.os.target() is .MacOs) && !is_set("DISPLAY") && !is_set("WAYLAND_DISPLAY")
+}
+
+/// `--no-browser` decides when it is given. Otherwise a browser opens when there is a screen.
+pub fn opens_browser(a: Args) -> bool needs { std.sys.Env } {
+    if a.on("no-browser") { return false }
+    a.has("no-browser") || !headless()
+}
+
+priv fn show_link(what: str, url: str, open: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    say("Sign in to $what in your browser:\n$url\n")
+    if !open { return }
+    let program = if std.os.target() is .MacOs { "open" } else { "xdg-open" }
+    if !installed(program) { say("Could not open the browser automatically ($program is not installed); open the link above.\n"); return }
+    let cmd = std.sys.command(program)
+    cmd.args = [url.clone()]
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    cmd.timeout_ns = 5_000_000_000
+    let _ = try std.sys.Process.run_status(cmd)
+}
+
+priv fn asked<T>(move r: Result<T, providers.Fail>) -> T fails { Stop } { or_stop(try server.from_provider(move r))? }
+
+priv fn claude_sign_in(name: str, open: bool) -> server.Saved
+    needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { Stop } {
+    let l = asked(try providers.claude_begin())?
+    show_link("Claude", l.url, open)
+    std.sys.Stdio.write_out("Paste the authorization code shown after signing in: ") ?? ()
+    let .Some(code) = read_line() else { fail .Error("read authorization code: EOF") }
+    or_stop(try server.claude_account(l.session, code, name))?
+}
+
+priv fn codex_done(t: providers.CodexTokens, name: str) -> server.Saved needs { std.sys.Clock, std.sys.Random } fails { Stop } {
+    let who = providers.codex_identity(t.id) ?? providers.CodexIdentity {}
+    or_stop(try server.codex_account(t, who, name))?
+}
+
+priv fn codex_device(name: str, open: bool) -> server.Saved
+    needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { Stop } {
+    let d = asked(try providers.codex_begin())?
+    show_link("Codex", providers.CODEX_VERIFY_URL, open)
+    say("Enter this code when asked: ${d.user_code}\n")
+    let every = std.num.parse_i64(d.interval.trim()) ?? 5
+    if every <= 0 { every = 5 }
+    let end = server.now_seconds() + 900
+    loop {
+        let polled = providers.codex_poll(d.device_auth_id, d.user_code) catch {
+            f => { let m = f.message(); fail .Error(if m.starts_with("token exchange") { "device auth token exchange failed: $m" } else { m }) }
+        }
+        if polled is .Some(t) { return codex_done(t, name)? }
+        if server.now_seconds() > end { fail .Error("device auth timed out after 900 seconds") }
+        std.time.sleep(std.time.seconds(every))
+    }
+}
+
+priv fn cursor_sign_in(name: str, open: bool) -> server.Saved
+    needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { Stop } {
+    let l = asked(try providers.cursor_begin(server.now_seconds()))?
+    show_link("Cursor", l.url, open)
+    say("Waiting for approval…")
+    loop {
+        if asked(try providers.cursor_poll(l, server.now_seconds()))? is .Some(token) {
+            let who = asked(try providers.cursor_identity(token))?
+            let named = if !name.trim().is_empty() { name.clone() } else if who.email.trim().is_empty() { "Cursor" } else { who.email.clone() }
+            return or_stop(try server.cursor_account(token, who, named))?
+        }
+        std.time.sleep(std.time.seconds(providers.CURSOR_POLL_SECONDS))
+    }
+}
+
+/// What the browser brought back to this machine.
+@derive(Eq, Show)
+pub enum Callback { Code(str), Refused { page: str, message: str }, Ignore }
+
+/// Reads the request line of a visit to the local sign-in address. Only a visit that knows `state`,
+/// which was only ever sent to OpenAI's page, can deliver a code.
+pub fn read_callback(line: str, state: str) -> Callback {
+    let words = line.split(" ")
+    if words.len() < 2 { return .Ignore }
+    let target = words[1].clone()
+    let at = target.find("?") ?? target.len()
+    let path = target[0..at].clone()
+    let query = if at < target.len() { target[at + 1..target.len()].clone() } else { "" }
+    if path == "/cancel" { return .Refused { page: "login cancelled", message: "login cancelled" } }
+    if path != "/auth/callback" { return .Ignore }
+    let problem = (std.url.query_param(query, "error") ?? "")
+    if !problem.is_empty() {
+        let detail = (std.url.query_param(query, "error_description") ?? "")
+        let text = if detail.trim().is_empty() { "oauth error: $problem" } else { "oauth error: $problem: $detail" }
+        return .Refused { page: text.clone(), message: text }
+    }
+    if !std.crypto.ct_eq((std.url.query_param(query, "state") ?? ""), state) { return .Refused { page: "oauth state mismatch", message: "oauth state mismatch" } }
+    let code = (std.url.query_param(query, "code") ?? "")
+    if code.trim().is_empty() { return .Refused { page: "missing authorization code", message: "missing authorization code" } }
+    .Code(code)
+}
+
+priv fn listen_on(port: u16) -> Option<std.os.Fd> needs { std.sys.Net } {
+    let fd = std.sys.Net.listen(.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001 }, port: port }, std.sys.ListenOptions {}) catch { std.sys.IoError { .. } => return .None }
+    .Some(fd)
+}
+
+/// Listens on the usual port, or on any free one. Only this machine can reach it.
+priv fn callback_listener() -> std.os.Fd needs { std.sys.Clock, std.sys.Net } fails { Stop } {
+    if listen_on(CODEX_PORT) is .Some(fd) { return fd }
+    cancel_other()
+    if listen_on(CODEX_PORT) is .Some(fd) { return fd }
+    if listen_on(0) is .Some(fd) { return fd }
+    fail .Error("cannot listen on 127.0.0.1 for the sign-in to return to")
+}
+
+/// Reads up to the first line of a request, for at most two seconds.
+priv fn first_line(fd: std.os.Fd) -> str needs { std.sys.Clock, std.sys.Net } {
+    let buf = std.bytes.Bytes.new()
+    let end = std.sys.Clock.now() + 2_000_000_000
+    while std.sys.Clock.now() < end && buf.len() < 16_384 {
+        match try std.sys.Net.recv_upto(fd, mut buf, 4_096) {
+            .Ok(0) => break
+            .Ok(_) => {}
+            .Err(_) => std.time.sleep(std.time.millis(20))
+        }
+        let text = std.text.from_utf8_lossy(buf.view_of())
+        if text.contains("\r\n\r\n") { return text[0..text.find("\r\n") ?? 0].clone() }
+    }
+    ""
+}
+
+priv fn reply(fd: std.os.Fd, status: str, kind: str, body: str) needs { std.sys.Net } {
+    std.sys.Net.send(fd, "HTTP/1.1 $status\r\nContent-Type: $kind; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body") ?? ()
+}
+
+/// Asks an older sign-in that still holds the port to give up.
+priv fn cancel_other() needs { std.sys.Clock, std.sys.Net } {
+    let fd = std.sys.Net.connect(.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001 }, port: CODEX_PORT }, .Some(std.os.Timespec { sec: 2, nsec: 0 })) catch { std.sys.IoError { .. } => return }
+    std.sys.Net.send(fd, "GET /cancel HTTP/1.1\r\nHost: 127.0.0.1:$CODEX_PORT\r\nConnection: close\r\n\r\n") ?? ()
+    std.time.sleep(std.time.millis(250))
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Signs in to Codex through a page that returns to this machine.
+priv fn codex_browser(name: str, open: bool) -> server.Saved
+    needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { Stop } {
+    let verifier = providers.base64url(asked(try providers.random_bytes(64))?)
+    let state = providers.base64url(asked(try providers.random_bytes(32))?)
+    let listener = callback_listener()?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener) catch { std.sys.IoError { .. } => fail .Error("cannot listen on 127.0.0.1 for the sign-in to return to") }
+    if port != CODEX_PORT { say("Callback port $CODEX_PORT unavailable, using $port") }
+    std.sys.Net.set_nonblocking(listener, true) ?? ()
+    let redirect = "http://localhost:$port/auth/callback"
+    show_link("Codex", providers.codex_browser_url(redirect, providers.base64url(std.crypto.sha256(verifier)), state), open)
+    let end = server.now_seconds() + 300
+    while server.now_seconds() < end {
+        let conn = std.sys.Net.accept_nonblocking(listener) catch { std.sys.IoError { .. } => { std.time.sleep(std.time.millis(50)); continue } }
+        defer std.sys.Net.close_quiet(move conn)
+        std.sys.Net.set_nonblocking(conn, true) ?? ()
+        let line = first_line(conn)
+        std.sys.Net.set_nonblocking(conn, false) ?? ()
+        if line.is_empty() { continue }
+        match read_callback(line, state) {
+            .Ignore => reply(conn, "404 Not Found", "text/plain", "404 page not found\n")
+            .Refused { page, message } => {
+                if message == "login cancelled" { reply(conn, "200 OK", "text/plain", page) } else { reply(conn, "400 Bad Request", "text/plain", "$page\n") }
+                fail .Error(message)
+            }
+            .Code(code) => {
+                match try providers.codex_exchange(code, redirect, verifier) {
+                    .Ok(t) => { reply(conn, "200 OK", "text/html", DONE_PAGE); return codex_done(t, name)? }
+                    .Err(f) => { reply(conn, "500 Internal Server Error", "text/plain", "token exchange failed\n"); fail .Error(f.message()) }
+                }
+            }
+        }
+    }
+    fail .Error("oauth login timed out after 300 seconds")
+}
+
+/// Runs the sign-in of `provider` that `--auth-flow` asks for.
+pub fn run_sign_in(provider: str, a: Args, name: str) -> server.Saved
+    needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { Stop } {
+    let flow = std.text.ascii_lower_str(a.get("auth-flow").trim())
+    let browser = flow == "browser" || flow == "oauth"
+    let open = opens_browser(a)
+    match provider {
+        "claude" => { if a.has("auth-flow") { fail .Bad("--auth-flow does not apply to Claude") }; claude_sign_in(name, open)? }
+        "cursor" => { if a.has("auth-flow") && !browser { fail .Bad("Cursor uses browser authentication") }; cursor_sign_in(name, open)? }
+        _ => if browser { codex_browser(name, open)? } else if flow == "device" { codex_device(name, open)? } else { fail .Bad("--auth-flow must be one of: device, browser") }
+    }
+}

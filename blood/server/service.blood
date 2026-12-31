@@ -1,0 +1,336 @@
+/// Reading usage: when to ask a provider, what to cache, and what to show when a read fails.
+namespace server
+
+priv const CREDITS_UNAVAILABLE: str = "Banked resets unavailable"
+priv const PLAN_CHECK: i64 = 3_600
+
+/// How old a reading may be for a forced refresh to reuse it, so pressing refresh repeatedly costs nothing.
+priv const FORCE_FRESH: i64 = 10
+/// Claude's usage endpoint is tightly limited: an account gets this many forced reads in a row, then
+/// one per interval. No limit is known for the other providers.
+priv const FORCE_BURST: i64 = 3
+priv const FORCE_INTERVAL: i64 = 180
+
+/// When a read may ask the provider.
+@derive(Copy, Eq, Show)
+pub enum Mode {
+    /// Never.
+    Cached
+    /// Once the minimum interval and any backoff have passed.
+    Due
+    /// Now, for a refresh a person asked for.
+    Now
+}
+
+/// Takes one forced read from the allowance, and says whether one was left. Each pays for one
+/// interval, starting now or where the last payment ends.
+pub fn Entry.spend_force(mut e: Entry, now: i64) -> bool {
+    let paid = std.num.max(e.force_paid_until, now)
+    if paid - now > (FORCE_BURST - 1) * FORCE_INTERVAL { return false }
+    e.force_paid_until = paid + FORCE_INTERVAL
+    true
+}
+
+/// What a forced read may really do. It waits out a provider's 429 and reuses a reading that is
+/// seconds old, also one that finished while this read waited for its turn.
+pub fn Entry.forced_mode(mut e: Entry, provider: str, asked_at: i64, now: i64) -> Mode {
+    if e.backoff_until > now { return .Due }
+    if e.fetched_at + FORCE_FRESH > asked_at { return .Cached }
+    if provider == "claude" && !e.spend_force(now) { return .Due }
+    .Now
+}
+
+/// What one read produced.
+priv struct Got {
+    reading: providers.Reading
+    snapshot: Option<usage.Snapshot> = .None
+    cached: bool = false
+    error: str = ""
+    source: str = ""
+}
+
+/// Minimum seconds between reads of one provider on a shared server.
+pub fn Vault.spacing(v: Vault, provider: str) -> i64 {
+    if !v.spaced { return 0 }
+    match provider { "codex" | "opencode-go" | "deepseek" | "cursor" => 30, _ => 60 }
+}
+
+priv fn window(kind: str, label: str, used: Option<f64>, reset_at: Option<i64>, seconds: Option<i64>) -> usage.Window {
+    let left: Option<f64> = if used is .Some(u) { .Some(usage.percent(100.0 - u)) } else { .None }
+    usage.Window { kind: kind.clone(), label: label.clone(), used_percent: used, remaining_percent: left, reset_at, window_seconds: seconds }
+}
+
+priv fn codex_windows(limits: Option<providers.CodexLimits>) -> Vec<usage.Window> {
+    let out: Vec<usage.Window> = []
+    let .Some(l) = limits else { return out }
+    // In the order Codex sent them, and only one of each kind.
+    for (w, short) in l.windows() {
+        let kind = if short { "short_window" } else { "long_window" }
+        if out.is_empty() || out[0].kind != kind { out.push(window(kind, if short { "5H" } else { "7D" }, .Some(w.used_percent), w.reset_at, w.limit_window_seconds)) }
+    }
+    out
+}
+
+priv fn claude_windows(r: providers.Reading) -> Vec<usage.Window> {
+    let out: Vec<usage.Window> = []
+    for m in r.list() {
+        if !m.scope.is_empty() || m.used_percent.is_none() { continue }
+        if m.slot == "session" { out.push(window("short_window", "5H", m.used_percent, m.reset_at, .Some(18_000))) }
+        if m.slot == "weekly" { out.push(window("long_window", "7D", m.used_percent, m.reset_at, .Some(604_800))) }
+    }
+    out
+}
+
+priv fn native_windows(r: providers.Reading) -> Vec<usage.Window> {
+    let out: Vec<usage.Window> = []
+    for m in r.list() {
+        out.push(window(match m.slot { "weekly" => "long_window", "monthly" => "monthly_window", _ => "short_window" }, m.label, m.used_percent, m.reset_at, .None))
+    }
+    out
+}
+
+/// The detailed view of accounts that have windows and banked resets.
+priv fn snapshot(a: Saved, e: Entry) -> Option<usage.Snapshot> {
+    let r = if e.provider_usage is .Some(x) { x.clone() } else { providers.Reading {} }
+    let native = a.auth_data.native_cli.is_some()
+    let windows = if native { native_windows(r) } else {
+        match a.provider { "codex" => codex_windows(e.rate_limit.clone()), "claude" => claude_windows(r), _ => return .None }
+    }
+    let credits: Option<usage.CreditMetric> = if e.reset_credits is .Some(c) { .Some(c.summary(native)) } else { .None }
+    let error = if credits.is_none() && !native { CREDITS_UNAVAILABLE } else { "" }
+    .Some(usage.Snapshot { plan_type: if e.plan_type.is_empty() { r.plan.clone() } else { e.plan_type.clone() }, windows, fetched_at_epoch_millis: e.fetched_at * 1000, credits, credits_error: error })
+}
+
+priv fn has_reading(e: Entry) -> bool { e.fetched_at > 0 && e.provider_usage.is_some() }
+
+priv fn from_cache(a: Saved, e: Entry, error: str) -> Got {
+    Got {
+        reading: if e.provider_usage is .Some(r) { r.clone() } else { providers.Reading {} }
+        snapshot: snapshot(a, e)
+        cached: true
+        error: error.clone()
+        source: e.source.clone()
+    }
+}
+
+/// Asks the provider. Renewed tokens go into `a` and readings into `e`, and what was learned before a failure is kept.
+priv fn ask(mut a: Saved, mut e: Entry, agent: str, now: i64) -> bool needs { http.Client } fails { providers.Fail } {
+    let credits_ok = true
+    let auth = a.auth_data.clone()
+    let reading = match a.provider {
+        "codex" => {
+            if auth.access_token.is_empty() || auth.refresh_token.is_empty() { fail .SignIn("account ${usage.quoted(a.name)} is missing credentials") }
+            let t = providers.CodexTokens { access: auth.access_token.clone(), refresh: auth.refresh_token.clone(), id: auth.id_token.clone() }
+            if providers.codex_refresh(t, now)? is .Some(new) {
+                t = new
+                a.auth_data.access_token = t.access.clone()
+                a.auth_data.refresh_token = t.refresh.clone()
+                a.auth_data.id_token = t.id.clone()
+            }
+            let (used, resets) = providers.codex_fetch(t.access, auth.account_id, agent)?
+            credits_ok = resets.is_some()
+            if resets is .Some(r) { e.reset_credits = .Some(r.clone()); e.reset_fetched_at = now }
+            e.rate_limit = used.rate_limit.clone()
+            used.reading()
+        }
+        "claude" => {
+            let t = providers.ClaudeTokens { access: auth.access_token.clone(), refresh: auth.refresh_token.clone(), expires_at: auth.expires_at ?? 0 }
+            let read = try providers.claude_fetch(mut t, now)
+            // Save renewed tokens even when the read failed: the old refresh token is already spent.
+            if t.access != auth.access_token {
+                a.auth_data.access_token = t.access.clone()
+                a.auth_data.refresh_token = t.refresh.clone()
+                a.auth_data.expires_at = .Some(t.expires_at)
+            }
+            let used = (move read)?
+            let r = used.reading()
+            match try used.resets(now) {
+                .Ok(c) => { e.reset_credits = .Some(c); e.reset_fetched_at = now }
+                .Err(_) => credits_ok = false
+            }
+            if a.plan_type.is_empty() || now - e.plan_checked_at >= PLAN_CHECK {
+                if (try providers.claude_profile(t.access)) is .Ok(p) { r.plan = p.plan(); e.plan_checked_at = now }
+            }
+            e.next_fetch_at = now + providers.CLAUDE_INTERVAL
+            r
+        }
+        "cursor" => {
+            let token = auth.access_token.clone()
+            let r = providers.cursor_fetch(auth.api_key, mut token, now)?
+            a.auth_data.access_token = token
+            r
+        }
+        _ => providers.fetch_api_key(a.provider, auth.api_key, agent)?
+    }
+    if !reading.plan.is_empty() { a.plan_type = reading.plan.clone() } else if a.provider == "claude" { reading.plan = a.plan_type.clone() }
+    if a.provider == "codex" || a.provider == "claude" { e.plan_type = reading.plan.clone() }
+    e.provider_usage = .Some(reading)
+    e.fetched_at = now
+    credits_ok
+}
+
+priv fn read_api(v: Vault, mut a: Saved, mut e: Entry, mode: Mode, now: i64) -> Got needs { http.Client } fails { providers.Fail } {
+    let refresh = mode != .Cached
+    let gap = v.spacing(a.provider)
+    if mode == .Due && gap > 0 && a.provider != "claude" {
+        if e.next_fetch_at > now && e.fetched_at == 0 { fail .Other("provider refresh is backing off; try again later") }
+        if e.fetched_at > 0 && (e.next_fetch_at > now || now < e.fetched_at + gap) { refresh = false }
+    }
+    if !usage.is_provider(a.provider) { fail .Other("unsupported provider ${usage.quoted(a.provider)}") }
+    if a.provider == "antigravity" { fail .Other("configure Antigravity as a native agy account on the server") }
+    if mode == .Due && a.provider == "claude" && e.next_fetch_at > now && has_reading(e) { refresh = false }
+    if !refresh {
+        if !has_reading(e) { fail .Other("no cached usage for account ${usage.quoted(a.name)}") }
+        return from_cache(a, e, "")
+    }
+    match try ask(mut a, mut e, v.agent, now) {
+        .Ok(credits_ok) => {
+            let shot = snapshot(a, e)
+            if !credits_ok && shot is .Some(s) { let t = s.clone(); t.credits_error = CREDITS_UNAVAILABLE; shot = .Some(t) }
+            Got { reading: if e.provider_usage is .Some(r) { r.clone() } else { providers.Reading {} }, snapshot: shot, source: "api" }
+        }
+        .Err(f) => {
+            if f.delay() is .Some(wait) { e.next_fetch_at = now + wait; e.backoff_until = now + wait }
+            if !has_reading(e) { fail f }
+            from_cache(a, e, f.message())
+        }
+    }
+}
+
+priv fn read_native(v: Vault, mut a: Saved, mut e: Entry, c: NativeConfig, mode: Mode, now: i64) -> Got needs { http.Client, Native } fails { providers.Fail } {
+    if mode == .Cached || (mode == .Due && e.next_fetch_at > now) {
+        if !has_reading(e) { fail .Other("native usage unavailable; wait for the next refresh or check the CLI on the server") }
+        return from_cache(a, e, e.native_error)
+    }
+    let want_plan = a.provider == "antigravity" && plan_due(a.plan_type, e.plan_checked_at, now)
+    let read = try Native.fetch(c, want_plan)
+    e.next_fetch_at = now + c.interval()
+    if read is .Ok(r) {
+        if !r.account_id.is_empty() && !a.auth_data.account_id.is_empty() && r.account_id != a.auth_data.account_id {
+            read = .Err(.Other("native CLI is signed in to a different account; update its server profile"))
+        } else if !r.email.is_empty() && !a.email.is_empty() && !same(r.email, a.email) {
+            read = .Err(.Other("native CLI email does not match this account"))
+        }
+    }
+    match move read {
+        .Ok(r) => {
+            if !r.account_id.is_empty() { a.auth_data.account_id = r.account_id.clone() }
+            if !r.email.is_empty() { a.email = r.email.clone() }
+            let reading = r.reading.clone()
+            // Plans are read less often than usage, so the last one stays in between.
+            if reading.plan.is_empty() { reading.plan = a.plan_type.clone() } else { a.plan_type = reading.plan.clone() }
+            if want_plan { e.plan_checked_at = now }
+            e.source = "native_cli"
+            e.native_error = ""
+            e.plan_type = reading.plan.clone()
+            e.provider_usage = .Some(reading.clone())
+            e.fetched_at = now
+            if r.resets is .Some(x) { e.reset_credits = .Some(x.clone()); e.reset_fetched_at = now }
+            Got { reading, snapshot: snapshot(a, e), source: "native_cli" }
+        }
+        .Err(f) => {
+            e.native_error = "Native usage unavailable; check its login or adapter on the server."
+            // Only an administrator can allow the saved API credentials as a fallback.
+            if c.fallback && a.auth_data.kind != "native_cli" && a.provider != "antigravity" {
+                let wait = e.next_fetch_at
+                e.next_fetch_at = 0
+                a.auth_data.native_cli = .None
+                let got = try read_api(v, mut a, mut e, mode, now)
+                a.auth_data.native_cli = .Some(c.clone())
+                e.next_fetch_at = std.num.max(e.next_fetch_at, wait)
+                if got is .Ok(g) && g.error.is_empty() && !g.cached {
+                    e.source = "api_fallback"
+                    e.native_error = ""
+                    return Got { source: "api_fallback", reading: g.reading.clone(), snapshot: g.snapshot.clone() }
+                }
+                e.native_error = "Native usage and API fallback unavailable; check this account on the server."
+                return (move got)?
+            }
+            if !has_reading(e) { fail f }
+            from_cache(a, e, f.message())
+        }
+    }
+}
+
+priv fn broken(id: str, message: str) -> usage.UsageResult { usage.UsageResult { account: usage.Account { id: id.clone(), name: "", provider: "" }, error: message.clone() } }
+
+/// Reads one account while holding its own lock, so overlapping refreshes from several devices become one request.
+priv fn Vault.read_one(v: Vault, id: str, wanted: Mode, asked_at: i64) -> usage.UsageResult needs { http.Client, Native, std.sys.Clock, std.sys.Fs } fails { usage.Refused } {
+    let busy = hold(v.cache_path(id))?
+    defer release(move busy)
+    let accounts = v.load()?
+    let a = accounts[find_account(accounts, id) catch { usage.Refused { .. } => return broken(id, "Account was removed") }].clone()
+    let e = v.entry(id)?
+    let old = a.clone()
+    let before = e.clone()
+    let now = now_seconds()
+    let mode = if wanted == .Now { e.forced_mode(a.provider, asked_at, now) } else { wanted }
+    // What a forced read costs is saved first, so it counts even if this process stops during the read.
+    if e != before { v.save_entry(id, e)?; before = e.clone() }
+    let got = if a.auth_data.native_cli is .Some(c) { try read_native(v, mut a, mut e, c.clone(), mode, now) } else { try read_api(v, mut a, mut e, mode, now) }
+    let gap = v.spacing(a.provider)
+    let backing_off = e.backoff_until > now
+    if gap > 0 && ((mode == .Due && e.next_fetch_at <= now) || (mode == .Now && !backing_off)) { e.next_fetch_at = std.num.max(e.next_fetch_at, now + gap) }
+    if e != before { v.save_entry(id, e)? }
+
+    let guard = hold(v.accounts_file)?
+    defer release(move guard)
+    let latest = v.load()?
+    let i = find_account(latest, id) catch { usage.Refused { .. } => { v.forget(id)?; return broken(id, "Account was removed") } }
+    // Leave the account alone when someone replaced its credentials during this read.
+    if a != old && latest[i].auth_data == old.auth_data {
+        latest[i].auth_data = a.auth_data.clone()
+        latest[i].email = a.email.clone()
+        latest[i].plan_type = a.plan_type.clone()
+        v.save(latest)?
+    }
+    let out = usage.UsageResult { account: latest[i].public() }
+    if e.fetched_at > 0 { out.fetched_at_epoch_millis = .Some(e.fetched_at * 1000) }
+    if backing_off { out.rate_limited_until_epoch_millis = .Some(e.backoff_until * 1000) }
+    if e.next_fetch_at > 0 { out.retry_at_epoch_millis = .Some(e.next_fetch_at * 1000) }
+    match got {
+        .Ok(g) => {
+            out.metrics = g.reading.list()
+            out.snapshot = g.snapshot.clone()
+            out.cached = g.cached
+            out.error = g.error.clone()
+            out.source = if g.source.is_empty() { "api" } else { g.source.clone() }
+        }
+        .Err(f) => {
+            out.error = f.message()
+            let blank = Entry {}
+            if e != blank { out.source = if e.source.is_empty() { "api" } else { e.source.clone() } }
+        }
+    }
+    out
+}
+
+/// Usage of one account, or of all when `target` is empty. Without `refresh` no provider is asked.
+pub fn Vault.usage(v: Vault, target: str, refresh: bool) -> Vec<usage.UsageResult>
+    needs { http.Client, Native, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { usage.Refused } { v.read(target, if refresh { .Due } else { .Cached })? }
+
+pub fn Vault.read(v: Vault, target: str, mode: Mode) -> Vec<usage.UsageResult>
+    needs { http.Client, Native, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { usage.Refused } {
+    let accounts = v.load()?
+    let ids: Vec<str> = []
+    if target.trim().is_empty() { for a in accounts { ids.push(a.id.clone()) } } else { ids.push(accounts[find_account(accounts, target)?].id.clone()) }
+    let asked_at = now_seconds()
+    // A slow provider holds up only itself. Four are read at a time.
+    std.tasks.for_n_bounded(ids.len(), 4) { i =>
+        v.read_one(ids[i], mode, asked_at) catch { usage.Refused { message } => broken(ids[i], message) }
+    }
+}
+
+/// Banked resets of one account. They arrive with its usage, so its spacing applies.
+pub fn Vault.resets(v: Vault, target: str, refresh: bool) -> usage.ResetCreditsResult
+    needs { http.Client, Native, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { usage.Refused } {
+    let accounts = v.load()?
+    let a = accounts[find_account(accounts, target)?].clone()
+    if !usage.supports_resets(a.provider) { fail refused("banked resets are unavailable for ${a.provider}") }
+    let r = v.read_one(a.id, if refresh { .Due } else { .Cached }, now_seconds())?
+    let e = v.entry(a.id)?
+    let .Some(credits) = e.reset_credits else {
+        fail refused("this account's source does not report banked reset details")
+    }
+    usage.ResetCreditsResult { account: r.account, credits: .Some(credits.public()), cached: r.cached || !r.error.is_empty() || e.reset_fetched_at < e.fetched_at }
+}

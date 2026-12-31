@@ -1,0 +1,191 @@
+/// Reports printed by the providers' own command-line tools.
+namespace providers
+
+@derive(Eq, Show)
+pub struct NativeReport {
+    pub reading: Reading
+    pub email: str = ""
+    pub account_id: str = ""
+    pub resets: Option<Resets> = .None
+}
+
+/// Lowercase runs of ASCII letters and digits.
+priv fn words(text: str) -> Vec<str> {
+    let t = std.text.ascii_lower_str(text)
+    let out: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') { continue }
+        if i > start { out.push(t[start..i].clone()) }
+        start = i + 1
+    }
+    if t.len() > start { out.push(t[start..t.len()].clone()) }
+    out
+}
+
+/// The cadence a bucket names. Never guessed from its reset time.
+priv fn cadence(text: str) -> str {
+    let w = words(text)
+    for i in 0..w.len() {
+        match w[i] {
+            "weekly" | "week" | "7d" | "10080m" => return "weekly"
+            "session" | "5h" | "300m" => return "session"
+            "5" | "five" => if i + 1 < w.len() && (w[i + 1] == "hour" || w[i + 1] == "hours") { return "session" }
+            _ => {}
+        }
+    }
+    ""
+}
+
+/// Reads `snake` or `camel`: print mode and the local status server spell fields differently.
+priv fn pick(v: std.json.Value, snake: str, camel: str) -> Option<std.json.Value> {
+    if v.get_view(camel) is .Some(x) { return .Some(x.to_owned()) }
+    if v.get_view(snake) is .Some(x) { return .Some(x.to_owned()) }
+    .None
+}
+
+priv fn pick_text(v: std.json.Value, snake: str, camel: str) -> str { if pick(v, snake, camel) is .Some(x) { x.as_str() ?? "" } else { "" } }
+
+/// The remaining share, 0 to 1. A missing one means unknown, not empty or full.
+priv fn remaining(bucket: std.json.Value) -> Option<f64> {
+    if pick(bucket, "remaining_fraction", "remainingFraction") is .Some(x) && x.as_f64().is_some() { return x.as_f64() }
+    let .Some(r) = bucket.get_view("remaining") else { return .None }
+    if pick(r, "remaining_fraction", "remainingFraction") is .Some(x) && x.as_f64().is_some() { return x.as_f64() }
+    let kind = text_claim(r, "case")
+    if kind == "remainingFraction" || kind == "remaining_fraction" { if r.get_view("value") is .Some(x) { return x.as_f64() } }
+    .None
+}
+
+priv fn agy_scope(group: str) -> str {
+    match std.text.ascii_lower_str(group) {
+        "gemini models" => "Gemini"
+        "claude and gpt models" | "claude/gpt models" => "Claude/GPT"
+        _ => group.clone()
+    }
+}
+
+/// Parses `agy -p /usage --output-format json`.
+pub fn parse_agy(text: str) -> Reading fails { Fail } {
+    let doc = std.json.Value.parse(text) catch { std.json.Bad { .. } => fail .Other("agy returned invalid usage JSON") }
+    let wrong = "agy returned no successful structured usage report; update agy and check its login"
+    let .Some(command) = doc.get_view("command") else { fail .Other(wrong) }
+    let .Some(data) = command.get_view("data") else { fail .Other(wrong) }
+    if text_claim(doc, "status") != "SUCCESS" || text_claim(command, "name") != "usage" { fail .Other(wrong) }
+    let summary = data.to_owned()
+    for _ in 0..4 {
+        let inner: Option<std.json.Value> = if summary.get_view("response") is .Some(x) { .Some(x.to_owned()) } else if summary.get_view("summary") is .Some(x) { .Some(x.to_owned()) } else { .None }
+        if move inner is .Some(x) { summary = x } else { break }
+    }
+    let metrics: Vec<usage.Metric> = []
+    let measured = false
+    if summary.get_view("groups") is .Some(groups) {
+        for i in 0..groups.len() {
+            let .Some(group) = groups.at_view(i) else { continue }
+            let named = pick_text(group, "display_name", "displayName").trim()
+            if named.is_empty() { named = text_claim(group, "name") }
+            let .Some(buckets) = group.get_view("buckets") else { continue }
+            if named.is_empty() { continue }
+            let scope = agy_scope(named)
+            for j in 0..buckets.len() {
+                let .Some(b) = buckets.at_view(j) else { continue }
+                if b.get_view("disabled") is .Some(d) && (d.as_bool() ?? false) { continue }
+                let slot = cadence(std.text.join([text_claim(b, "window"), pick_text(b, "bucket_id", "bucketId"), text_claim(b, "id"), pick_text(b, "display_name", "displayName"), text_claim(b, "name")], " "))
+                if slot.is_empty() { continue }
+                let used: Option<f64> = .None
+                if remaining(b) is .Some(left) && left >= 0.0 && left <= 1.0 { used = .Some((1.0 - left) * 100.0); measured = true }
+                metrics.push(percentage(slot, std.text.ascii_upper_str("$scope $slot"), used, unix(pick_text(b, "reset_time", "resetTime")), scope))
+            }
+        }
+    }
+    if !measured { fail .Other("Antigravity CLI reported no measured quota limits") }
+    Reading { metrics: .Some(metrics) }
+}
+
+/// `G1_ULTRA_LITE_TIER` becomes `Ultra Lite`.
+priv fn g1_tier(value: str) -> str {
+    if value.len() <= 8 || !value.starts_with("G1_") || !value.ends_with("_TIER") { return "" }
+    let parts: Vec<str> = []
+    let middle = value[3..value.len() - 5].clone()
+    for w in middle.split("_") { parts.push(capitalized(w)) }
+    std.text.join(parts, " ")
+}
+
+/// The plan in agy's user status. Fails with `SignIn` when agy is signed out, and is empty when unknown.
+pub fn parse_agy_plan(text: str) -> str fails { Fail } {
+    let doc = std.json.Value.parse(text) catch { std.json.Bad { .. } => fail .Other("agy returned invalid user status") }
+    let .Some(user) = doc.get_view("userStatus") else { fail .Other("agy returned invalid user status") }
+    if user.get_view("planStatus") is .Some(s) && s.get_view("planInfo") is .Some(p) && !text_claim(p, "planName").is_empty() { return text_claim(p, "planName") }
+    if user.get_view("planInfo") is .Some(p) && !text_claim(p, "planName").is_empty() { return text_claim(p, "planName") }
+    if user.get_view("userTier") is .Some(t) && !text_claim(t, "name").is_empty() { return text_claim(t, "name") }
+    let tier = g1_tier(text_claim(user, "g1Tier"))
+    if !tier.is_empty() { return tier }
+    if user.get_view("cascadeModelConfigData") is .Some(c) && std.text.ascii_lower_str(text_claim(c, "errorMessage")).contains("not logged in") {
+        fail .SignIn("agy is not signed in")
+    }
+    ""
+}
+
+@derive(std.Json) priv struct NcWindow { @std.Json(rename: "usedPercent") used: Option<f64>, @std.Json(rename: "windowDurationMins") minutes: Option<i64>, @std.Json(rename: "resetsAt") resets_at: Option<i64> }
+@derive(std.Json) priv struct NcBucket { @std.Json(rename: "planType") plan: Option<str>, @std.Json(rename: "limitName") name: Option<str>, primary: Option<NcWindow>, secondary: Option<NcWindow> }
+@derive(std.Json) priv struct NcCredit { status: str = "", title: Option<str>, @std.Json(rename: "grantedAt") granted: i64 = 0, @std.Json(rename: "expiresAt") expires: Option<i64> }
+@derive(std.Json) priv struct NcResets { @std.Json(rename: "availableCount") available: i64 = 0, credits: Option<Vec<NcCredit>> }
+@derive(std.Json) priv struct NcLimits {
+    @std.Json(rename: "rateLimits") limits: Option<NcBucket>
+    @std.Json(rename: "rateLimitsByLimitId") buckets: Option<Map<str, NcBucket>>
+    @std.Json(rename: "rateLimitResetCredits") resets: Option<NcResets>
+}
+
+priv fn nc_add(mut out: Vec<usage.Metric>, b: NcBucket, scope: str) {
+    let slots = ["session", "weekly"]
+    for (i, w) in [(0u64, b.primary.clone()), (1u64, b.secondary.clone())] {
+        let .Some(x) = w else { continue }
+        let slot = slots[i].clone()
+        if x.minutes is .Some(m) { if m >= 40_320 { slot = "monthly" } else if m >= 10_080 { slot = "weekly" } }
+        out.push(usage.Metric { kind: "percentage", slot: slot.clone(), label: "$scope ${std.text.ascii_upper_str(slot)}".trim(), used_percent: x.used, reset_at: x.resets_at, scope: scope.clone() })
+    }
+}
+
+/// Maps `account/rateLimits/read` from `codex app-server`.
+pub fn parse_native_codex(text: str) -> NativeReport fails { Fail } {
+    let data = usage.from_json<NcLimits>(text) catch { std.json.Bad { .. } => fail .Other("invalid native Codex result") }
+    let metrics: Vec<usage.Metric> = []
+    let plan = if data.limits is .Some(l) { text_or(l.plan) } else { "" }
+    if data.buckets is .Some(buckets) && buckets.len() > 0 {
+        let keys: Vec<str> = buckets.keys_view().to_vec()
+        keys.sort()
+        for key in keys {
+            let .Some(b) = buckets.lookup(key) else { continue }
+            let named = text_or(b.name).trim()
+            nc_add(mut metrics, b, if key == "codex" { "" } else if named.is_empty() { key } else { named })
+        }
+    } else if data.limits is .Some(l) { nc_add(mut metrics, l, "") }
+    if metrics.is_empty() { fail .Other("Codex reported no quota windows") }
+    check_reading(Reading { metrics: .Some(metrics.clone()) })?
+    let resets: Option<Resets> = .None
+    if data.resets is .Some(r) && r.credits is .Some(list) {
+        let credits: Vec<usage.ResetCredit> = []
+        for c in list {
+            credits.push(usage.ResetCredit {
+                status: c.status.clone()
+                title: text_or(c.title)
+                granted_at: rfc3339(c.granted)
+                expires_at: if c.expires is .Some(at) { rfc3339(at) } else { "" }
+            })
+        }
+        resets = .Some(Resets { available_count: r.available, total_earned_unknown: true, credits: .Some(credits) })
+    }
+    NativeReport { reading: Reading { plan, metrics: .Some(metrics) }, resets }
+}
+
+pub fn rfc3339(at: i64) -> str { std.time.format_rfc3339(std.time.Timestamp { ns: at * 1_000_000_000 }) }
+
+/// Checks a report from an administrator's own adapter before it is cached.
+pub fn check_reading(r: Reading) fails { Fail } {
+    if r.metrics.is_none() && r.plan.is_empty() { fail .Other("native adapter returned no usage measurements") }
+    for m in r.list() {
+        if m.slot != "session" && m.slot != "weekly" && m.slot != "monthly" { fail .Other("native adapter returned an invalid metric slot") }
+        if m.kind != "percentage" && m.kind != "text" { fail .Other("native adapter returned an invalid metric kind") }
+        if m.used_percent is .Some(u) && !(u >= 0.0 && u <= 100.0) { fail .Other("native adapter returned an invalid percentage") }
+    }
+}

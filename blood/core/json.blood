@@ -1,0 +1,77 @@
+/// Reading JSON written by other programs.
+namespace usage
+
+/// Writes `v` without members that are `null` and without repeated members, where the last one counts.
+priv fn write_tidy(v: std.json.Value, mut out: str) {
+    match v {
+        .Object { keys, values } => {
+            // A map keeps this fast for an object with very many members.
+            let last: Map<str, u64> = Map.new()
+            for i in 0..keys.len() { let _ = last.insert(keys[i].clone(), i) }
+            out.push("{")
+            let first = true
+            for i in 0..keys.len() {
+                if values[i] is .Null || last.lookup(keys[i]) != .Some(i) { continue }
+                if !first { out.push(",") }
+                first = false
+                out.push(std.json.encode(keys[i]))
+                out.push(":")
+                write_tidy(values[i], mut out)
+            }
+            out.push("}")
+        }
+        .List { items } => {
+            out.push("[")
+            let first = true
+            for i in 0..items.len() {
+                if items[i] is .Null { continue }
+                if !first { out.push(",") }
+                first = false
+                write_tidy(items[i], mut out)
+            }
+            out.push("]")
+        }
+        _ => out.push(v.encode())
+    }
+}
+
+/// Decodes JSON the way the Go version does: a `null` counts as a missing member. Blood's own
+/// decoder refuses it, and providers do send `"title": null`.
+pub fn from_json<T: std.Json>(text: str) -> T fails { std.json.Bad } {
+    std.json.decode<T>(text) catch {
+        _ => {
+            let clean = ""
+            write_tidy(std.json.Value.parse(text)?, mut clean)
+            if clean == "null" { clean = "{}" }
+            std.json.decode<T>(clean)?
+        }
+    }
+}
+
+/// `text` in quotes, with quotes, backslashes and control characters escaped. A name can then not
+/// move the cursor or change colors where it is printed.
+pub fn quoted(text: str) -> str {
+    let out = "\""
+    let start: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b >= 0x20 && b != 0x7f && b != '"' && b != '\\' { continue }
+        out.push(text[start..i])
+        start = i + 1
+        out.push(match b {
+            '"' => "\\\""
+            '\\' => "\\\\"
+            0x07 => "\\a"
+            0x08 => "\\b"
+            0x09 => "\\t"
+            0x0a => "\\n"
+            0x0b => "\\v"
+            0x0c => "\\f"
+            0x0d => "\\r"
+            _ => "\\x${std.enc.hex_str([b])}"
+        })
+    }
+    out.push(text[start..text.len()])
+    out.push("\"")
+    out
+}

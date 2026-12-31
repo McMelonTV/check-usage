@@ -1,0 +1,46 @@
+namespace usage
+
+priv fn paired() -> Connection { Connection { url: "https://cu.example.ts.net", token: "device-secret", server_id: "paired-server" } }
+
+priv fn reply(status: u16, server_id: str, body: str) -> http.StubReply fails { http.InvalidHeader } {
+    let headers = http.ClientHeaders.new()
+    if !server_id.is_empty() { headers.append("X-Check-Usage-Server-ID", server_id)? }
+    http.StubReply.Ok { status, headers, body: std.bytes.of_str(body) }
+}
+
+priv fn failure(r: http.StubReply) -> str {
+    provide { http.Client.Stub(http.ClientStubConfig { default_reply: .Some(r.clone()) }) } {
+        try { let _ = fetch_usage(paired(), true)?; "ok" } catch { Refused { message } => message }
+    }
+}
+
+test "replies from the wrong place are explained" {
+    assert failure(reply(502, "", "bad gateway")?).contains("unavailable (HTTP 502")
+    assert failure(reply(200, "", "{}")?).contains("did not come from a check-usage server")
+    assert failure(reply(502, "replacement-server", "")?).contains("identity changed")
+    assert failure(reply(401, "paired-server", "")?).contains("pair again")
+    assert failure(reply(307, "paired-server", "")?).contains("HTTP 307")
+}
+
+test "a result, an RPC error and a bad envelope are told apart" {
+    assert failure(reply(200, "paired-server", r#"{"jsonrpc":"2.0","id":1,"result":[]}"#)?) == "ok"
+    assert failure(reply(200, "paired-server", r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"Application error","data":"no such account"}}"#)?) == "no such account"
+    assert failure(reply(200, "paired-server", r#"{"jsonrpc":"2.0","id":2,"result":[]}"#)?).contains("envelope")
+}
+
+test "pairing returns a usable connection" {
+    provide { http.Client.Stub(http.ClientStubConfig { default_reply: .Some(reply(200, "s1", r#"{"server_id":"s1","token":"t1","device":{}}"#)?) }) } {
+        assert pair("https://cu.example.ts.net", "abc")? == Connection { url: "https://cu.example.ts.net", token: "t1", server_id: "s1" }
+    }
+}
+
+test "a saved connection loads again" {
+    provide { std.sys.MemFs } {
+        save_connection("/home/me/.config/check-usage/client.json", paired())?
+        assert load_connection("/home/me/.config/check-usage/client.json")? == paired()
+    }
+}
+
+test "an unreachable server is described in plain words" {
+    assert failure(.Err { kind: .Connect { detail: "Connection refused" } }) == "cannot reach usage server: Connection refused"
+}

@@ -1,0 +1,118 @@
+namespace check_usage
+
+priv const T: i64 = 1_800_000_000
+
+priv fn limit(slot: str, left: f64, minutes: i64, scope: str = "") -> usage.Metric {
+    usage.Metric { kind: "percentage", slot: slot.clone(), label: "", used_percent: .Some(100.0 - left), reset_at: .Some(T + minutes * 60 + 30), scope: scope.clone() }
+}
+
+priv fn account(name: str, provider: str, metrics: Vec<usage.Metric>) -> usage.UsageResult {
+    usage.UsageResult { account: usage.Account { id: name.clone(), name: name.clone(), provider: provider.clone() }, metrics: metrics.clone(), fetched_at_epoch_millis: .Some(T * 1000) }
+}
+
+/// Every kind of account the layouts must place.
+priv fn everyone(layout: str) -> Dash {
+    let results: Vec<usage.UsageResult> = [
+        account("Antigravity", "antigravity", [limit("session", 0.0, 54, "Gemini"), limit("weekly", 54.0, 8_640, "Gemini"), limit("session", 100.0, 0, "Claude/GPT"), limit("weekly", 100.0, 0, "Claude/GPT")]),
+        account("Work", "antigravity", [limit("session", 45.0, 120, "Gemini"), limit("weekly", 5.0, 1_440, "Gemini")]),
+        account("Claude", "claude", [limit("session", 100.0, 0), limit("weekly", 0.0, 840)]),
+        account("Claude Max", "claude", [limit("session", 63.0, 200), limit("weekly", 41.0, 4_320), limit("monthly", 22.0, 4_320, "Fable weekly")]),
+        account("Codex a-very-long-workspace-name", "codex", []),
+        account("Codex Team", "codex", [limit("session", 48.0, 268), limit("weekly", 77.0, 8_640)]),
+        account("Cursor", "cursor", [limit("monthly", 16.0, 17_280, "Cursor models"), limit("monthly", 0.0, 17_280, "Other models")]),
+        account("DeepSeek", "deepseek", [usage.Metric { kind: "text", slot: "session", label: "", text: "$$12.40" }]),
+        account("Fireworks 日本語アカウント", "fireworks", [limit("session", 50.0, 10)]),
+        account("OpenCode", "opencode-go", [limit("session", 66.0, 120), limit("weekly", 35.0, 5_760), limit("monthly", 80.0, 28_800)]),
+        account("Vercel Token Pass", "vercel", [usage.Metric { kind: "percentage", slot: "session", label: "" }]),
+        account(" ", "vercel", [limit("monthly", 99.8, 400_000)]),
+    ]
+    let d = Dash { clock_ms: T * 1000, settings: usage.Settings { usage_layout: layout.clone(), lab_tiles: true, lab_cards: true, usage_display: "remaining" } }
+    let _ = d.refresh()
+    let _ = d.apply(.Loaded { results, at: T })
+    d
+}
+
+priv fn grid_text(d: Dash) -> str {
+    let out = ""
+    if d.grid() is .Some(g) { for l in g.lines { for s in l.spans { out.push(s.text) }; out.push("\n") } }
+    out
+}
+
+test "tiles and cards fit every terminal size" {
+    provide { std.sys.Host } {
+        for layout in ["tiles", "cards"] { for cols in [102u64, 124, 200] { for rows in [12u64, 16, 20, 28, 36, 44, 60] { for noisy in [false, true] {
+            let d = everyone(layout)
+            d.cols = cols
+            d.lines = rows
+            if noisy { d.error = "offline"; d.notice = "Renamed" }
+            let width = std.num.min(120u64, cols - 4)
+            for end in [0u64, 999] {
+                d.scroll = end
+                let k = inks(.Dark, "default")
+                let all = screen(d, width, rows, k)
+                assert all.len() < rows
+                for l in all {
+                    let n: u64 = 0
+                    for s in l.spans { n += s.text.str_width() }
+                    assert n == l.width && n <= width
+                }
+            }
+        } } } }
+    }
+}
+
+test "scrolling reaches every account and stops at the end" {
+    for layout in ["tiles", "cards"] {
+        let d = everyone(layout)
+        d.lines = 22
+        assert grid_text(d).contains("↑/↓ to scroll")
+        let seen = grid_text(d)
+        for _ in 0..200u64 { let _ = d.press("down"); seen.push(grid_text(d)) }
+        for name in ["Gemini", "Max", "Team", "Cursor models", "DeepSeek", "Token Pass", "(unnamed)", "日本語"] { assert seen.contains(name) }
+        let last = d.scroll
+        let _ = d.press("up")
+        assert d.scroll == last - 1
+    }
+}
+
+test "the lab layouts must be turned on, and leave when turned off" {
+    let d = everyone("list")
+    d.settings.lab_tiles = false
+    d.settings.lab_cards = false
+    let _ = d.press("v")
+    assert d.settings.usage_layout == "list" && d.grid().is_none()
+    d.settings.change(10, 1)
+    assert d.press("v") is .Do(.Save(_))
+    assert d.settings.usage_layout == "cards"
+    // Accounts are not managed here.
+    let _ = d.press("d")
+    assert d.armed.is_empty() && d.grid().is_some()
+    d.settings.change(10, 1)
+    assert d.settings.usage_layout == "list"
+    assert (std.json.decode<usage.Settings>("{\"usage_layout\":\"tiles\",\"lab_cards\":true}") ?? usage.Settings {}).fixed().usage_layout == "list"
+}
+
+test "a terminal too short for the layout shows the list" {
+    let d = everyone("tiles")
+    d.lines = 14
+    assert d.grid().is_none()
+}
+
+test "the summary counts what is ready and names what is back next" {
+    let text = grid_text(everyone("cards"))
+    assert text.contains("ready   next back  Antigravity Gemini 54m")
+    assert text.contains("<1%") == false && text.contains("100%")
+}
+
+test "every limit is shown and named" {
+    let cards = grid_text(everyone("cards"))
+    assert cards.contains("✦ Fable weekly") && cards.contains("■ 5h") && cards.contains("━ week") && cards.contains("$$12.40")
+    let tiles = grid_text(everyone("tiles"))
+    assert tiles.contains("✦ Fable wk") && tiles.contains("no shared limit") == false && !tiles.contains("no 5h limit") && tiles.contains("277d")
+}
+
+test "settings keep the chosen one in view" {
+    assert settings_range(0, 100) == (0, 11)
+    let (a, b) = settings_range(9, 6)
+    assert a <= 9 && b > 9
+}

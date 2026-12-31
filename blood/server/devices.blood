@@ -1,0 +1,165 @@
+/// Server settings, pairing codes and device tokens. Only hashes of codes and tokens are stored.
+namespace server
+
+pub const PAIRING_SECONDS: i64 = 600
+
+@derive(std.Json, Eq, Show)
+pub struct Config {
+    pub server_id: str = ""
+    pub listen: str = ""
+    @std.Json(omit_empty: true) pub public_url: str = ""
+    pub accounts_file: str = ""
+    pub cache_dir: str = ""
+    pub state_dir: str = ""
+}
+
+@derive(std.Json, Eq)
+pub struct Device {
+    pub id: str = ""
+    pub name: str = ""
+    pub access: str = "read"
+    pub created_at: i64 = 0
+    @std.Json(omit_empty: true) pub token_hash: str = ""
+}
+
+@derive(std.Json) priv struct Pending { name: str, access: str, expires_at: i64 }
+
+@derive(std.Json, Eq)
+pub struct Paired { pub server_id: str, pub device: Device, pub token: str }
+
+pub fn default_config_path() -> str needs { std.sys.Env } { std.path.join(usage.config_dir(), "server.json") }
+pub fn default_accounts_path() -> str needs { std.sys.Env } { std.path.join(usage.config_dir(), "accounts.json") }
+
+pub fn default_cache_dir() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? "."
+    let root = if std.os.target() is .MacOs { std.path.join(home, "Library/Caches") } else {
+        let set = std.sys.Env.var("XDG_CACHE_HOME") ?? ""
+        if set.is_empty() { std.path.join(home, ".cache") } else { set }
+    }
+    std.path.join(root, "check-usage/accounts")
+}
+
+pub fn Config.vault(c: Config) -> Vault { Vault { accounts_file: c.accounts_file.clone(), cache_dir: c.cache_dir.clone(), spaced: true } }
+
+/// Splits `127.0.0.1:8787` or `[::1]:8787`.
+pub fn split_listen(listen: str) -> (str, u16) fails { usage.Refused } {
+    let bad = "server listen address must include host and port"
+    let parts = listen.split(":")
+    if parts.len() < 2 { fail refused(bad) }
+    let last = parts[parts.len() - 1].clone()
+    let port = std.num.parse_u64(last) catch { std.Malformed { .. } | std.Overflow { .. } => fail refused(bad) }
+    if port > 65_535 { fail refused(bad) }
+    let host = listen[0..listen.len() - last.len() - 1].clone()
+    if host.starts_with("[") && host.ends_with("]") { host = host[1..host.len() - 1].clone() }
+    (host, port.to_u16())
+}
+
+pub fn load_config(path: str) -> Config needs { std.sys.Fs } fails { usage.Refused } {
+    let text = std.sys.Fs.read_text(path) catch { _ => fail refused("cannot read server configuration") }
+    let c = usage.from_json<Config>(text) catch { std.json.Bad { .. } => fail refused("invalid server configuration") }
+    if c.server_id.is_empty() || c.accounts_file.is_empty() || c.cache_dir.is_empty() || c.state_dir.is_empty() { fail refused("incomplete server configuration") }
+    let (host, _) = split_listen(c.listen)?
+    if !usage.private_ip(host) { fail refused("bind to loopback or an explicit Tailscale IP, not a public/wildcard interface") }
+    c
+}
+
+pub fn save_config(path: str, c: Config) needs { std.sys.Fs } fails { usage.Refused } { write_json(path, c, "server configuration")? }
+
+/// Loads the settings, creating them on first use. The flag says whether they are new.
+pub fn ensure_config(path: str) -> (Config, bool) needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { usage.Refused } {
+    if std.sys.Fs.exists(path) ?? false { return (load_config(path)?, false) }
+    let c = Config {
+        server_id: token(24)?
+        listen: "127.0.0.1:8787"
+        accounts_file: default_accounts_path()
+        cache_dir: default_cache_dir()
+        state_dir: std.path.join(std.path.parent(path) ?? ".", "server-state")
+    }
+    save_config(path, c)?
+    (c, true)
+}
+
+priv fn token(bytes: u64) -> str needs { std.sys.Random } fails { usage.Refused } {
+    providers.base64url(providers.random_bytes(bytes) catch { f => fail refused(f.message()) })
+}
+
+priv fn digest(text: str) -> str { std.enc.hex_str(std.crypto.sha256(text)) }
+
+priv fn is_device_id(id: str) -> bool {
+    if id.len() != 32 { return false }
+    for i in 0..id.len() { let b = id.byte(i); if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false } }
+    true
+}
+
+priv fn device_path(c: Config, id: str) -> str { std.path.join(std.path.join(c.state_dir, "devices"), "$id.json") }
+
+/// Makes a one-time code that expires in ten minutes.
+pub fn create_pairing(c: Config, name: str, write: bool, now: i64) -> str needs { std.sys.Fs, std.sys.Random } fails { usage.Refused } {
+    let n = name.trim()
+    if n.is_empty() || n.len() > 100 { fail refused("device name must be between 1 and 100 characters") }
+    let code = token(32)?
+    let record = Pending { name: n, access: if write { "write" } else { "read" }, expires_at: now + PAIRING_SECONDS }
+    write_json(std.path.join(std.path.join(c.state_dir, "pairings"), "${digest(code)}.json"), record, "pairing code")?
+    code
+}
+
+/// Registers a device and returns its token, which is not stored.
+pub fn add_device(c: Config, name: str, access: str, now: i64) -> Paired needs { std.sys.Fs, std.sys.Random } fails { usage.Refused } {
+    let id = random_hex(16)?
+    let secret = "$id.${token(32)?}"
+    let n = name.trim()
+    let d = Device { id, name: if n.is_empty() { "local" } else { n[0..n.floor_char_boundary(100)].clone() }, access: access.clone(), created_at: now, token_hash: digest(secret) }
+    write_json(device_path(c, d.id), d, "device")?
+    d.token_hash = ""
+    Paired { server_id: c.server_id.clone(), device: d, token: secret }
+}
+
+pub fn redeem(c: Config, code: str, now: i64) -> Paired needs { std.sys.Fs, std.sys.Random } fails { usage.Refused } {
+    let bad = "invalid or expired pairing code"
+    if code.len() != 43 { fail refused(bad) }
+    let path = std.path.join(std.path.join(c.state_dir, "pairings"), "${digest(code)}.json")
+    let claimed = "$path.claimed"
+    // Renaming is atomic, so only one of several simultaneous clients gets the code.
+    std.sys.Fs.rename(path, claimed) catch { std.sys.IoError { .. } => fail refused(bad) }
+    let record = try read_json<Pending>(claimed, "pairing code")
+    std.sys.Fs.remove(claimed) ?? ()
+    if record is .Ok(.Some(r)) && now < r.expires_at { return add_device(c, r.name, r.access, now)? }
+    fail refused(bad)
+}
+
+pub fn authenticate(c: Config, secret: str) -> Option<Device> needs { std.sys.Fs } {
+    let parts = secret.split(".")
+    if parts.len() != 2 || !is_device_id(parts[0]) || parts[1].len() != 43 { return .None }
+    let found = try read_json<Device>(device_path(c, parts[0]), "device")
+    if found is .Ok(.Some(d)) && d.id == parts[0] && d.token_hash.len() == 64 && std.crypto.ct_eq(digest(secret), d.token_hash) {
+        let out = d.clone()
+        out.token_hash = ""
+        return .Some(out)
+    }
+    .None
+}
+
+/// Paired devices, newest first.
+pub fn list_devices(c: Config) -> Vec<Device> needs { std.sys.Fs } fails { usage.Refused } {
+    let dir = std.path.join(c.state_dir, "devices")
+    if !(std.sys.Fs.exists(dir) ?? false) { return [] }
+    let out: Vec<Device> = []
+    for f in std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => fail refused("cannot read paired devices") } {
+        if !f.name.ends_with(".json") { continue }
+        if read_json<Device>(std.path.join(dir, f.name), "a paired device")? is .Some(d) { let x = d.clone(); x.token_hash = ""; out.push(x) }
+    }
+    out.sort_by { a, b => if a.created_at == b.created_at { std.text.ascii_lower_str(a.name).cmp(std.text.ascii_lower_str(b.name)) } else { b.created_at.cmp(a.created_at) } }
+    out
+}
+
+pub fn revoke_device(c: Config, target: str) needs { std.sys.Fs } fails { usage.Refused } {
+    let t = target.trim()
+    let id = t.clone()
+    if !is_device_id(t) {
+        let found = list_devices(c)?.filter { d => same(d.name, t) }
+        if found.is_empty() { fail refused("device not found (pass a device ID or name from server devices list)") }
+        if found.len() > 1 { fail refused("multiple devices share that name; revoke by device ID instead") }
+        id = found[0].id.clone()
+    }
+    std.sys.Fs.remove(device_path(c, id)) catch { std.sys.IoError { .. } => fail refused("device not found (pass a device ID or name from server devices list)") }
+}

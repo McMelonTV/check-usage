@@ -1,0 +1,249 @@
+/// Adding, renaming and removing accounts, and signing in.
+namespace server
+
+/// A change that was saved. `action` is `added`, `updated`, `renamed` or `removed`.
+@derive(std.Json, Eq, Show)
+pub struct Mutation { pub action: str, pub account: usage.Account }
+
+/// The state of a sign-in: `pending` or `complete`.
+@derive(std.Json, Eq, Show)
+pub struct SignIn {
+    pub status: str
+    @std.Json(omit_empty: true) pub action: str = ""
+    @std.Json(omit_empty: true) pub account: Option<usage.Account> = .None
+}
+
+/// A provider failure as a message.
+pub fn from_provider<T>(move r: Result<T, providers.Fail>) -> T fails { usage.Refused } {
+    match move r {
+        .Ok(v) => v
+        .Err(f) => fail refused(f.message())
+    }
+}
+
+pub fn Vault.list(v: Vault) -> Vec<usage.Account> needs { std.sys.Fs } fails { usage.Refused } {
+    let guard = hold(v.accounts_file)?
+    defer release(move guard)
+    let accounts = v.load()?
+    let out: Vec<usage.Account> = []
+    for a in accounts { out.push(a.public()) }
+    out.sort_by { a, b =>
+        let p = std.text.ascii_lower_str(usage.provider_name(a.provider)).cmp(std.text.ascii_lower_str(usage.provider_name(b.provider)))
+        if p is .Equal { std.text.ascii_lower_str(a.name).cmp(std.text.ascii_lower_str(b.name)) } else { p }
+    }
+    out
+}
+
+pub fn Vault.rename(v: Vault, target: str, name: str) -> Mutation needs { std.sys.Fs } fails { usage.Refused } {
+    let wanted = name.trim()
+    if wanted.is_empty() { fail refused("new account name cannot be empty") }
+    let guard = hold(v.accounts_file)?
+    defer release(move guard)
+    let accounts = v.load()?
+    let i = find_account(accounts, target)?
+    for j in 0..accounts.len() { if j != i && same(accounts[j].name, wanted) { fail refused("account name ${usage.quoted(wanted)} already exists") } }
+    accounts[i].name = wanted.clone()
+    v.save(accounts)?
+    Mutation { action: "renamed", account: accounts[i].public() }
+}
+
+pub fn Vault.remove(v: Vault, target: str) -> Mutation needs { std.sys.Fs } fails { usage.Refused } {
+    let guard = hold(v.accounts_file)?
+    defer release(move guard)
+    let accounts = v.load()?
+    let i = find_account(accounts, target)?
+    let gone = accounts[i].clone()
+    let kept = accounts.filter { a => a.id != gone.id }
+    v.save(kept)?
+    v.forget(gone.id)?
+    Mutation { action: "removed", account: gone.public() }
+}
+
+pub fn takes_api_key(provider: str) -> bool {
+    match provider {
+        "opencode-go" | "deepseek" | "fireworks" | "vercel" | "vercel-token-pass" | "cursor" => true
+        _ => false
+    }
+}
+
+/// Adds an API-key account, or replaces the key of `account`.
+pub fn Vault.save_key(v: Vault, account: str, provider: str, key: str, name: str) -> Mutation needs { std.sys.Fs, std.sys.Random } fails { usage.Refused } {
+    if !takes_api_key(provider) { fail refused("provider ${usage.quoted(provider)} does not support API-key accounts") }
+    let secret = key.trim()
+    if secret.is_empty() { fail refused("api_key is required") }
+    let id = random_hex(12)?
+    let auth = Auth { kind: "api_key", api_key: secret }
+    let guard = hold(v.accounts_file)?
+    defer release(move guard)
+    let accounts = v.load()?
+    if !account.trim().is_empty() {
+        let i = find_account(accounts, account)?
+        if accounts[i].provider != (if provider == "vercel-token-pass" { "vercel" } else { provider }) {
+            fail refused("account ${usage.quoted(accounts[i].name)} does not use provider ${usage.provider_name(provider)}")
+        }
+        accounts[i].auth_data = auth.clone()
+        v.save(accounts)?
+        v.forget(accounts[i].id)?
+        return Mutation { action: "updated", account: accounts[i].public() }
+    }
+    let base = if name.trim().is_empty() { usage.provider_name(provider) } else { name.trim() }
+    let unique = base.clone()
+    let n: u64 = 2
+    while accounts.any({ a => same(a.name, unique) }) { unique = "$base $n"; n += 1 }
+    let kind = if provider == "vercel-token-pass" { "vercel" } else { provider.clone() }
+    let made = Saved { id: id.clone(), name: unique, provider: kind, plan_type: if provider == "opencode-go" { "Go" } else { "" }, auth_data: auth.clone() }
+    accounts.push(made.clone())
+    v.save(accounts)?
+    Mutation { action: "added", account: made.public() }
+}
+
+pub fn NativeConfig.check(c: NativeConfig, provider: str) fails { usage.Refused } {
+    if c.driver != "agy" && c.driver != "codex" && c.driver != "json" { fail refused("native driver must be agy, codex, or json") }
+    if (c.driver == "agy" && provider != "antigravity") || (c.driver == "codex" && provider != "codex") { fail refused("native driver does not match provider") }
+    if c.driver == "json" && c.executable.is_empty() { fail refused("JSON adapter requires an executable") }
+    if c.driver != "json" && !c.args.is_empty() { fail refused("built-in native drivers use fixed usage-only arguments") }
+    let timeout = c.timeout_seconds ?? 0
+    if timeout < 0 || timeout > 120 || (c.refresh_seconds ?? 0) < 0 { fail refused("invalid native timeout or refresh interval") }
+    for key in c.env.keys_view() {
+        if key.is_empty() || key.contains("=") || key.contains("\0") || key == "HOME" { fail refused("invalid native environment override; use provider configuration directories") }
+    }
+}
+
+/// Reads an account through a local tool from now on. Never reachable over the network.
+pub fn Vault.save_native(v: Vault, account: str, provider: str, name: str, config: NativeConfig) -> Mutation needs { std.sys.Fs, std.sys.Random } fails { usage.Refused } {
+    if !usage.is_provider(provider) { fail refused("unsupported provider ${usage.quoted(provider)}") }
+    config.check(provider)?
+    let id = random_hex(12)?
+    let guard = hold(v.accounts_file)?
+    defer release(move guard)
+    let accounts = v.load()?
+    let wanted = name.trim()
+    if !account.is_empty() {
+        let i = find_account(accounts, account)?
+        if accounts[i].provider != provider { fail refused("provider does not match existing account") }
+        accounts[i].auth_data.native_cli = .Some(config.clone())
+        if !name.is_empty() { accounts[i].name = if wanted.is_empty() { usage.provider_name(provider) } else { wanted } }
+        v.save(accounts)?
+        v.forget(accounts[i].id)?
+        return Mutation { action: "updated", account: accounts[i].public() }
+    }
+    if wanted.is_empty() { wanted = usage.provider_name(provider) }
+    if accounts.any({ a => same(a.name, wanted) }) { fail refused("account name already exists") }
+    let made = Saved { id: id.clone(), name: wanted.clone(), provider: provider.clone(), auth_data: Auth { kind: "native_cli", native_cli: .Some(config.clone()) } }
+    accounts.push(made.clone())
+    v.save(accounts)?
+    Mutation { action: "added", account: made.public() }
+}
+
+priv fn default_name(email: str, now: i64) -> str {
+    let at = email.find("@") ?? 0
+    if at > 0 { email[0..at].clone() } else if email.trim().is_empty() { "account-$now" } else { email.clone() }
+}
+
+/// The saved account a sign-in belongs to: same provider and person, and not a different plan or name.
+priv fn matching(accounts: Vec<Saved>, c: Saved, named: bool) -> Option<u64> {
+    for i in 0..accounts.len() {
+        let a = accounts[i].clone()
+        if a.provider != c.provider { continue }
+        let person = !a.email.is_empty() && !c.email.is_empty() && same(a.email, c.email)
+        let id = c.provider == "cursor" && !c.auth_data.account_id.is_empty() && c.auth_data.account_id == a.auth_data.account_id
+        if !person && !id { continue }
+        if named && !same(a.name, c.name) { continue }
+        if !a.plan_type.is_empty() && !c.plan_type.is_empty() && !same(a.plan_type, c.plan_type) { continue }
+        return .Some(i)
+    }
+    .None
+}
+
+/// Saves a finished sign-in over the account it matches, or as a new account.
+priv fn Vault.save_sign_in(v: Vault, made: Saved, named: bool) -> SignIn needs { std.sys.Fs } fails { usage.Refused } {
+    let guard = hold(v.accounts_file)?
+    defer release(move guard)
+    let accounts = v.load()?
+    v.put_sign_in(accounts, made, named, matching(accounts, made, named))?
+}
+
+/// Stores `made` at `at`, or at the end. The accounts file has to be held.
+priv fn Vault.put_sign_in(v: Vault, accounts: Vec<Saved>, made: Saved, named: bool, at: Option<u64>) -> SignIn needs { std.sys.Fs } fails { usage.Refused } {
+    let all = accounts.clone()
+    let new = made.clone()
+    let action = "added"
+    if at is .Some(i) {
+        new.id = all[i].id.clone()
+        if !named { new.name = all[i].name.clone() }
+        if new.provider == "cursor" { new.plan_type = all[i].plan_type.clone() }
+        all[i] = new.clone()
+        action = "updated"
+    } else { all.push(new.clone()) }
+    v.save(all)?
+    if new.provider == "cursor" { v.forget(new.id)? }
+    SignIn { status: "complete", action, account: .Some(new.public()) }
+}
+
+/// The name given, or one made from the email address.
+pub fn account_name(name: str, email: str) -> str needs { std.sys.Clock } {
+    if name.trim().is_empty() { default_name(email, now_seconds()) } else { name.trim() }
+}
+
+pub fn codex_account(t: providers.CodexTokens, who: providers.CodexIdentity, name: str) -> Saved needs { std.sys.Clock, std.sys.Random } fails { usage.Refused } {
+    Saved {
+        id: random_hex(12)?, name: account_name(name, who.email), provider: "codex", email: who.email.clone(), plan_type: who.plan.clone()
+        auth_data: Auth { kind: "chatgpt", id_token: t.id.clone(), access_token: t.access.clone(), refresh_token: t.refresh.clone(), account_id: who.account_id.clone() }
+    }
+}
+
+/// Finishes a Claude sign-in without saving it.
+pub fn claude_account(session: str, code: str, name: str) -> Saved needs { http.Client, std.sys.Clock, std.sys.Random } fails { usage.Refused } {
+    let who = from_provider(try providers.claude_complete(session, code, now_seconds()))?
+    Saved {
+        id: random_hex(12)?, name: account_name(name, who.email), provider: "claude", email: who.email.clone(), plan_type: who.plan.clone()
+        auth_data: Auth { kind: "claude_oauth", access_token: who.tokens.access.clone(), refresh_token: who.tokens.refresh.clone(), account_id: who.uuid.clone(), expires_at: .Some(who.tokens.expires_at) }
+    }
+}
+
+/// Swaps an approved browser token for an API key. `name` is used as given.
+pub fn cursor_account(token: str, who: providers.CursorIdentity, name: str) -> Saved needs { http.Client, std.sys.Clock, std.sys.Random } fails { usage.Refused } {
+    let key = from_provider(try providers.cursor_create_key(token, now_seconds()))?
+    Saved {
+        id: random_hex(12)?, name: name.clone(), provider: "cursor", email: who.email.clone()
+        auth_data: Auth { kind: "api_key", api_key: key, access_token: token.clone(), account_id: who.account_id() }
+    }
+}
+
+pub fn Vault.poll_codex(v: Vault, session: str, user_code: str, name: str) -> SignIn
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { usage.Refused } {
+    let .Some(t) = from_provider(try providers.codex_poll(session, user_code))? else { return SignIn { status: "pending" } }
+    let who = from_provider(try providers.codex_identity(t.id))?
+    v.save_sign_in(codex_account(t, who, name)?, !name.trim().is_empty())?
+}
+
+pub fn Vault.finish_claude(v: Vault, session: str, code: str, name: str) -> SignIn
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { usage.Refused } {
+    v.save_sign_in(claude_account(session, code, name)?, !name.trim().is_empty())?
+}
+
+/// Polls a Cursor sign-in once. With `target`, it replaces that account's login if the same person signed in.
+pub fn Vault.poll_cursor(v: Vault, login: providers.CursorLogin, name: str, target: str) -> SignIn
+    needs { http.Client, Logins, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { usage.Refused } {
+    let .Some(token) = from_provider(try providers.cursor_poll(login, now_seconds()))? else { return SignIn { status: "pending" } }
+    Logins.drop(login.id)
+    let who = from_provider(try providers.cursor_identity(token))?
+    let guard = hold(v.accounts_file)?
+    defer release(move guard)
+    let accounts = v.load()?
+    let at: Option<u64> = .None
+    if !target.trim().is_empty() {
+        let i = find_account(accounts, target)?
+        let old = accounts[i].clone()
+        if old.provider != "cursor" { fail refused("account ${usage.quoted(old.name)} does not use Cursor") }
+        // Checked before making a key, so a wrong account leaves no key behind.
+        if (!old.auth_data.account_id.is_empty() && old.auth_data.account_id != who.account_id()) || (!old.email.is_empty() && !same(old.email, who.email)) {
+            fail refused("signed in to a different Cursor account")
+        }
+        at = .Some(i)
+    }
+    let named = !name.trim().is_empty()
+    let made = cursor_account(token, who, account_name(name, who.email))?
+    if at.is_none() { at = matching(accounts, made, named) }
+    v.put_sign_in(accounts, made, named, at)?
+}

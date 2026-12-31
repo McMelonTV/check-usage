@@ -1,0 +1,38 @@
+/// Banked resets: grants that refill a limit early. Codex's wire format is the shared form.
+namespace providers
+
+@derive(std.Json, Eq, Show)
+pub struct Resets {
+    pub available_count: i64 = 0
+    pub total_earned_count: i64 = 0
+    /// Native reports leave out the lifetime total.
+    pub total_earned_unknown: bool = false
+    pub credits: Option<Vec<usage.ResetCredit>> = .None
+}
+
+pub fn Resets.list(r: Resets) -> Vec<usage.ResetCredit> { if r.credits is .Some(c) { c.clone() } else { [] } }
+
+pub fn is_available(c: usage.ResetCredit) -> bool { std.text.ascii_lower_str(c.status.trim()) == "available" }
+
+/// The count and the first expiry, for a usage snapshot. Only a `native` report may leave out the total.
+pub fn Resets.summary(r: Resets, native: bool) -> usage.CreditMetric {
+    let first: Option<i64> = .None
+    for c in r.list() {
+        if !is_available(c) { continue }
+        if unix(c.expires_at) is .Some(at) && at < (first ?? std.i64.MAX) { first = .Some(at) }
+    }
+    usage.CreditMetric {
+        available_count: r.available_count
+        total_earned_count: if native && r.total_earned_unknown { .None } else { .Some(r.total_earned_count) }
+        earliest_expiry_epoch_seconds: first
+    }
+}
+
+/// What clients see: only the resets that can be used now.
+pub fn Resets.public(r: Resets) -> usage.ResetCredits {
+    usage.ResetCredits {
+        available_count: r.available_count
+        total_earned_count: if r.total_earned_unknown { .None } else { .Some(r.total_earned_count) }
+        credits: r.list().filter { c => is_available(c) }
+    }
+}

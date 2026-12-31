@@ -1,0 +1,127 @@
+/// Command-line flags with the rules of Go's `flag` package, which scripts written for the Go
+/// version rely on: one or two dashes, `--name value` or `--name=value`, and flags end at the
+/// first other argument or at `--`.
+namespace check_usage
+
+/// What a flag's value has to be. `Switch` flags need none.
+@derive(Eq)
+pub enum Takes { Text, Whole, Switch }
+
+pub struct Flag { pub name: str, pub help: str, pub value: str = "", pub takes: Takes = .Switch }
+
+/// How a command ends: with a status, or with a message.
+@derive(Eq, Show)
+pub enum Stop {
+    Status(u8)
+    /// `error: ...` and status 1.
+    Error(str)
+    /// `error: ...` and status 2: the command was given something it cannot use.
+    Bad(str)
+    /// The text alone and status 2.
+    Usage(str)
+}
+
+@derive(Eq)
+pub struct Args { pub set: Map<str, str> = Map.new(), pub defaults: Map<str, str> = Map.new(), pub rest: Vec<str> = [] }
+
+/// A command's flags and how it explains them.
+pub struct Command {
+    pub name: str
+    pub flags: Vec<Flag> = []
+    /// Printed instead of `Usage of name:`.
+    pub intro: str = ""
+    /// Printed on standard error after the flags when they are wrong.
+    pub after: str = ""
+    /// Whether the explanation goes to standard output.
+    pub to_output: bool = false
+    /// The status of `-h`.
+    pub help_status: u8 = 2
+    pub dashes: str = "--"
+}
+
+pub fn switch(name: str, help: str) -> Flag { Flag { name: name.clone(), help: help.clone() } }
+pub fn text_flag(name: str, value: str, help: str) -> Flag { Flag { name: name.clone(), help: help.clone(), value: value.clone(), takes: .Text } }
+pub fn whole_flag(name: str, value: i64, help: str) -> Flag { Flag { name: name.clone(), help: help.clone(), value: std.text.show(value), takes: .Whole } }
+
+pub fn Command.show(s: Command) needs { std.sys.Stdio } {
+    let out = if s.intro.is_empty() { "Usage of ${s.name}:\n" } else { "${s.intro}\n" }
+    let flags = s.flags.clone()
+    flags.sort_by { a, b => a.name.cmp(b.name) }
+    for f in flags {
+        let kind = match f.takes { .Text => " string", .Whole => " int", .Switch => "" }
+        let value = if f.value.is_empty() { "" } else if f.takes is .Text { " (default ${usage.quoted(f.value)})" } else { " (default ${f.value})" }
+        out.push("  ${s.dashes}${f.name}$kind\n    \t${f.help}$value\n")
+    }
+    s.put(out)
+}
+
+priv fn Command.put(s: Command, text: str) needs { std.sys.Stdio } {
+    if s.to_output { std.sys.Stdio.write_out(text) ?? () } else { std.sys.Stdio.write_err_bytes(text) ?? () }
+}
+
+priv fn Command.refuse(s: Command, message: str) -> Stop needs { std.sys.Stdio } {
+    s.put("$message\n")
+    s.show()
+    if !s.after.is_empty() { warn(s.after) }
+    .Status(2)
+}
+
+priv fn is_whole(text: str) -> bool { { let n: Option<i64> = try std.num.parse_i64(text); n.is_some() } }
+
+pub fn Command.parse(s: Command, args: Vec<str>) -> Args needs { std.sys.Stdio } fails { Stop } {
+    let out = Args {}
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if a == "--" { break }
+        if !a.starts_with("-") || a == "-" { i -= 1; break }
+        let body = if a.starts_with("--") { a[2..a.len()].clone() } else { a[1..a.len()].clone() }
+        if body.is_empty() || body.starts_with("-") || body.starts_with("=") { fail s.refuse("bad flag syntax: $a") }
+        let at = body.find("=") ?? body.len()
+        let name = body[0..at].clone()
+        let .Some(f) = s.flags.find({ f => f.name == name }) else {
+            if name == "h" || name == "help" {
+                s.show()
+                if !s.after.is_empty() { warn(s.after) }
+                fail .Status(s.help_status)
+            }
+            fail s.refuse("flag provided but not defined: -$name")
+        }
+        let given = at < body.len()
+        let value = if given { body[at + 1..body.len()].clone() } else { "" }
+        if f.takes is .Switch {
+            value = match value {
+                "" if !given => "true"
+                "1" | "t" | "T" | "TRUE" | "true" | "True" => "true"
+                "0" | "f" | "F" | "FALSE" | "false" | "False" => "false"
+                _ => fail s.refuse("invalid boolean value ${usage.quoted(value)} for -$name: parse error")
+            }
+        } else if !given {
+            if i >= args.len() { fail s.refuse("flag needs an argument: -$name") }
+            value = args[i].clone()
+            i += 1
+        }
+        if f.takes is .Whole && !is_whole(value) { fail s.refuse("invalid value ${usage.quoted(value)} for flag -$name: parse error") }
+        out.set.insert(name, value)
+    }
+    while i < args.len() { out.rest.push(args[i].clone()); i += 1 }
+    for f in s.flags { out.defaults.insert(f.name.clone(), f.value.clone()) }
+    out
+}
+
+/// The value given, or the flag's default.
+pub fn Args.get(a: Args, name: str) -> str { a.set.lookup(name) ?? (a.defaults.lookup(name) ?? "") }
+pub fn Args.has(a: Args, name: str) -> bool { a.set.contains(name) }
+pub fn Args.has_any(a: Args, names: [str]) -> bool { names.any({ n => a.has(n) }) }
+pub fn Args.on(a: Args, name: str) -> bool { a.get(name) == "true" }
+pub fn Args.whole(a: Args, name: str) -> i64 { std.num.parse_i64(a.get(name)) ?? 0 }
+pub fn Args.at(a: Args, i: u64) -> str { a.rest.get_cloned(i) ?? "" }
+
+/// Turns a refusal into the message a command prints.
+pub fn or_stop<T>(move r: Result<T, usage.Refused>) -> T fails { Stop } {
+    match move r {
+        .Ok(v) => v
+        .Err(e) => fail .Error(e.message)
+    }
+}

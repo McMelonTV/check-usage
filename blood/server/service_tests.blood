@@ -1,0 +1,174 @@
+namespace server
+
+priv const HOUR: i64 = 3_600
+
+/// A stand-in for native tools that always fails.
+layer Native.Broken: Native {
+    fn fetch(_config: NativeConfig, _want_plan: bool) -> providers.NativeReport fails { providers.Fail } { fail .Other("probe failed") }
+}
+
+/// A native tool signed in as `email`.
+layer Native.As(move email: str): Native {
+    fn fetch(_config: NativeConfig, _want_plan: bool) -> providers.NativeReport fails { providers.Fail } {
+        providers.NativeReport { reading: providers.Reading { plan: "pro", metrics: .Some([providers.percentage("weekly", "WEEKLY", .Some(30.0), .None)]) }, email: email.clone() }
+    }
+}
+
+priv fn vault() -> Vault { Vault { accounts_file: "/data/accounts.json", cache_dir: "/data/cache", spaced: true } }
+
+priv fn stubbed(path: str, status: u16, body: str) -> http.StubRoute {
+    http.StubRoute { matcher: .Exact { path: path.clone() }, reply: .Ok { status, body: std.bytes.of_str(body) } }
+}
+
+priv fn jwt(exp: i64) -> str { "h.${providers.base64url("{\"exp\":$exp}")}.s" }
+
+test "accounts written by Go load, and saving keeps every credential" {
+    provide { std.sys.MemFs } {
+        let v = vault()
+        std.sys.Fs.make_dir_all("/data")?
+        std.sys.write_text(v.accounts_file, r#"{"accounts":[{"id":"1","name":"Work","provider":"claude","email":"a@b.c","auth_data":{"type":"claude_oauth","access_token":"A","refresh_token":"R","expires_at":5}},{"id":"2","name":"Ag","provider":"antigravity","auth_data":{"native_cli":{"driver":"agy","env":{"X":"1"}},"type":"native_cli"}}]}"#)?
+        let _ = v.rename("work", "Main")?
+        let a = v.load()?
+        assert a[0].name == "Main" && a[0].auth_data.refresh_token == "R" && a[0].auth_data.expires_at == .Some(5)
+        assert a[1].auth_data.native_cli is .Some(c) && c.driver == "agy" && c.env.lookup("X") == .Some("1")
+        assert v.list()?[0].name == "Ag" && !std.json.encode(v.list()?).contains("access_token")
+    }
+}
+
+test "damaged accounts are reported and never overwritten" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/data")?
+        std.sys.write_text("/data/accounts.json", "{\"accounts\":[{")?
+        assert (try vault().rename("a", "b")) is .Err(e) && e.message.contains("damaged")
+        assert std.sys.Fs.read_text("/data/accounts.json")? == "{\"accounts\":[{"
+    }
+}
+
+test "API keys get distinct names, and replacing one keeps the account" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let v = vault()
+        let first = v.save_key("", "opencode-go", "k1", "")?
+        assert first.account.name == "OpenCode" && first.account.plan_type == "Go"
+        assert v.save_key("", "opencode-go", "k2", "")?.account.name == "OpenCode 2"
+        assert v.save_key(first.account.id, "opencode-go", "k3", "")?.action == "updated"
+        assert v.load()?.len() == 2 && v.load()?[0].auth_data.api_key == "k3"
+        assert (try v.save_key("", "claude", "k", "")).is_err()
+        assert v.remove("OpenCode 2")?.action == "removed" && v.load()?.len() == 1
+    }
+}
+
+test "a shared server spaces its reads and falls back to the cache" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test, std.tasks.Tasks.Deterministic, Native.Broken } {
+        std.sys.Clock.Test.advance(std.time.seconds(1_000_000))
+        let v = vault()
+        let id = v.save_key("", "deepseek", "secret", "")?.account.id
+        provide { http.Client.Stub(http.ClientStubConfig { routes: [stubbed("/user/balance", 200, r#"{"is_available":true,"balance_infos":[{"currency":"USD","total_balance":"12.50"}]}"#)] }) } {
+            let r = v.usage("", true)?
+            assert r[0].account.plan_type == "USD 12.50" && !r[0].cached && r[0].error.is_empty()
+            assert r[0].retry_at_epoch_millis == .Some((now_seconds() + 30) * 1000)
+        }
+        // Nothing is stubbed now, so a request would fail.
+        provide { http.Client.Stub(http.ClientStubConfig {}) } {
+            assert v.usage(id, true)?[0].cached && v.usage(id, true)?[0].error.is_empty()
+            std.sys.Clock.Test.advance(std.time.seconds(31))
+            let r = v.usage(id, true)?[0]
+            assert r.cached && !r.error.is_empty() && r.account.plan_type == "USD 12.50"
+        }
+    }
+}
+
+test "a rate limit is honored for as long as the provider asks" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test, std.tasks.Tasks.Deterministic, Native.Broken } {
+        std.sys.Clock.Test.advance(std.time.seconds(1_000_000))
+        let v = vault()
+        let id = v.save_key("", "deepseek", "secret", "")?.account.id
+        let headers = http.ClientHeaders.new()
+        headers.append("Retry-After", "420")?
+        provide { http.Client.Stub(http.ClientStubConfig { default_reply: .Some(.Ok { status: 429, headers }) }) } { let _ = v.usage(id, true)? }
+        assert v.entry(id)?.next_fetch_at == now_seconds() + 420
+        provide { http.Client.Stub(http.ClientStubConfig {}) } { assert v.usage(id, true)?[0].error.contains("backing off") }
+    }
+}
+
+test "Codex usage and banked resets are cached together" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.Tasks.Deterministic, Native.Broken } {
+        std.sys.Clock.Test.advance(std.time.seconds(1_000_000))
+        let v = vault()
+        v.save([Saved { id: "one", name: "Personal", provider: "codex", auth_data: Auth { kind: "chatgpt", access_token: jwt(now_seconds() + HOUR), refresh_token: "r" } }])?
+        provide { http.Client.Stub(http.ClientStubConfig { routes: [
+            stubbed("/backend-api/wham/usage", 200, r#"{"plan_type":"pro","rate_limit":{"primary_window":{"used_percent":25,"limit_window_seconds":18000,"reset_at":2000},"secondary_window":{"used_percent":60,"limit_window_seconds":604800,"reset_at":3000}}}"#),
+            stubbed("/backend-api/wham/rate-limit-reset-credits", 200, r#"{"available_count":1,"total_earned_count":2,"credits":[{"status":"available","title":"Ready","granted_at":"","redeem_started_at":"","redeemed_at":"","expires_at":"2026-08-08T12:00:00Z"},{"status":"redeemed","title":"Used"}]}"#),
+        ] }) } {
+            let r = v.usage("one", true)?[0]
+            let .Some(s) = r.snapshot else { assert false; return }
+            assert s.windows.len() == 2 && s.windows[0].remaining_percent == .Some(75.0) && s.windows[1].kind == "long_window"
+            assert s.credits is .Some(c) && c.available_count == 1 && c.total_earned_count == .Some(2)
+        }
+        provide { http.Client.Stub(http.ClientStubConfig {}) } {
+            let c = v.resets("personal", false)?
+            assert c.cached && c.credits is .Some(x) && x.credits.len() == 1 && x.credits[0].title == "Ready"
+        }
+    }
+}
+
+test "Claude tokens renewed before a failed read are saved" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.Tasks.Deterministic, Native.Broken } {
+        std.sys.Clock.Test.advance(std.time.seconds(1_000_000))
+        let v = vault()
+        v.save([Saved { id: "c", name: "C", provider: "claude", auth_data: Auth { kind: "claude_oauth", access_token: "old", refresh_token: "spent", expires_at: .Some(1) } }])?
+        provide { http.Client.Stub(http.ClientStubConfig { routes: [stubbed("/v1/oauth/token", 200, r#"{"access_token":"new","refresh_token":"next","expires_in":3600}"#), stubbed("/api/oauth/usage", 500, "{}")] }) } {
+            assert !v.usage("c", true)?[0].error.is_empty()
+        }
+        assert v.load()?[0].auth_data.refresh_token == "next"
+    }
+}
+
+test "a broken native tool keeps the last reading, and a wrong login is refused" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test, std.tasks.Tasks.Deterministic, http.Client.Stub(http.ClientStubConfig {}) } {
+        std.sys.Clock.Test.advance(std.time.seconds(1_000_000))
+        let v = vault()
+        let id = v.save_native("", "codex", "", NativeConfig { driver: "codex" })?.account.id
+        provide { Native.As("me@example.com") } { assert v.usage(id, true)?[0].source == "native_cli" }
+        assert v.load()?[0].email == "me@example.com"
+        std.sys.Clock.Test.advance(std.time.seconds(61))
+        provide { Native.As("other@example.com") } {
+            let r = v.usage(id, true)?[0]
+            assert r.error.contains("does not match") && r.metrics.len() == 1 && r.cached
+        }
+        std.sys.Clock.Test.advance(std.time.seconds(61))
+        provide { Native.Broken } { assert v.usage(id, true)?[0].error == "probe failed" }
+        // While waiting to retry, clients still see that something is wrong.
+        provide { Native.Broken } { assert v.usage(id, true)?[0].error.contains("check its login") }
+    }
+}
+
+test "native settings are checked before they are saved" {
+    assert (try NativeConfig { driver: "agy" }.check("codex")).is_err()
+    assert (try NativeConfig { driver: "json" }.check("deepseek")).is_err()
+    assert (try NativeConfig { driver: "codex", args: ["--danger"] }.check("codex")).is_err()
+    assert (try NativeConfig { driver: "codex" }.check("codex")).is_ok()
+    assert NativeConfig { driver: "agy", refresh_seconds: .Some(30) }.interval() == 300 && NativeConfig { driver: "json", refresh_seconds: .Some(120) }.interval() == 120
+    assert plan_due("", 0, 3_600) && !plan_due("Pro", 0, 82_800) && plan_due("Pro", 0, 86_400)
+}
+
+test "the local API reads and saves display settings" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test, std.tasks.Tasks.Deterministic, http.Client.Stub(http.ClientStubConfig {}), Native.Broken, Logins.Memory } {
+        let v = vault()
+        assert run_method(v, "settings.get", "")? == std.json.encode(usage.Settings {})
+        let saved = run_method(v, "settings.set", "{\"usage_display\":\"remaining\",\"bar_order\":\"nope\",\"auto_refresh_seconds\":300}")?
+        assert saved == run_method(v, "settings.get", "{}")?
+        assert usage.load_settings("/data/settings.json") == usage.Settings { usage_display: "remaining", auto_refresh_seconds: 300 }
+    }
+}
+
+test "a forced refresh respects a provider's limit, fresh readings and Claude's allowance" {
+    let e = Entry { fetched_at: 100, next_fetch_at: 5_000 }
+    assert e.forced_mode("codex", 1_000, 1_000) == .Now
+    assert e.forced_mode("codex", 109, 1_000) == .Cached
+    let limited = Entry { backoff_until: 1_001 }
+    assert limited.forced_mode("codex", 1_000, 1_000) == .Due
+    for _ in 0..3 { assert e.forced_mode("claude", 1_000, 1_000) == .Now }
+    assert e.forced_mode("claude", 1_000, 1_000) == .Due
+    // One interval later there is room for one more.
+    assert e.forced_mode("claude", 1_180, 1_180) == .Now && e.forced_mode("claude", 1_180, 1_180) == .Due
+}

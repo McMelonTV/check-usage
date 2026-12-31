@@ -1,0 +1,175 @@
+namespace providers
+
+priv const CODEX_CLIENT: str = "app_EMoamEEZ73f0CkXaXp7hrann"
+priv const CODEX_AUTH: str = "https://auth.openai.com"
+pub const CODEX_VERIFY_URL: str = "https://auth.openai.com/codex/device"
+
+@derive(std.Json, Eq, Show)
+pub struct CodexWindow {
+    pub used_percent: f64 = 0.0
+    pub limit_window_seconds: Option<i64> = .None
+    pub reset_at: Option<i64> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CodexLimits {
+    pub primary_window: Option<CodexWindow> = .None
+    pub secondary_window: Option<CodexWindow> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CodexUsage {
+    pub plan_type: Option<str> = .None
+    pub rate_limit: Option<CodexLimits> = .None
+}
+
+/// A window up to a day long is the session window, whatever its position.
+priv fn is_short(w: CodexWindow, fallback: bool) -> bool {
+    if w.limit_window_seconds is .Some(s) { s >= 1 && s <= 86_400 } else { fallback }
+}
+
+/// The windows as sent, each with whether it is the session window.
+pub fn CodexLimits.windows(l: CodexLimits) -> Vec<(CodexWindow, bool)> {
+    let out: Vec<(CodexWindow, bool)> = []
+    if l.primary_window is .Some(w) { out.push((w.clone(), is_short(w, true))) }
+    if l.secondary_window is .Some(w) { out.push((w.clone(), is_short(w, false))) }
+    out
+}
+
+pub fn CodexLimits.pick(l: CodexLimits, short: bool) -> Option<CodexWindow> {
+    if l.primary_window is .Some(w) && is_short(w, true) == short { return .Some(w.clone()) }
+    if l.secondary_window is .Some(w) && is_short(w, false) == short { return .Some(w.clone()) }
+    .None
+}
+
+priv fn limit_metric(l: CodexLimits, short: bool, slot: str) -> usage.Metric {
+    let label = std.text.ascii_upper_str(slot)
+    if l.pick(short) is .Some(w) { percentage(slot, label, .Some(w.used_percent), w.reset_at) } else { percentage(slot, label, .None, .None) }
+}
+
+pub fn CodexUsage.reading(u: CodexUsage) -> Reading {
+    let plan = text_or(u.plan_type)
+    let .Some(limits) = u.rate_limit else { return Reading { plan } }
+    Reading { plan, metrics: .Some([limit_metric(limits, true, "session"), limit_metric(limits, false, "weekly")]) }
+}
+
+@derive(Eq)
+pub struct CodexTokens { pub access: str, pub refresh: str, pub id: str }
+
+@derive(std.Json) priv struct TokenReply { id_token: str = "", access_token: str = "", refresh_token: str = "" }
+
+priv fn codex_tokens(form: Vec<(str, str)>, operation: str) -> TokenReply needs { http.Client } fails { Fail } {
+    let body = ""
+    for (k, v) in form { push_pair(mut body, k, v) }
+    let req = with_headers(http.ClientRequest.post("$CODEX_AUTH/oauth/token").with_text_body(body), [("Content-Type", "application/x-www-form-urlencoded"), ("User-Agent", USER_AGENT)])?
+    let out = decode<TokenReply>(send(req, operation)?, operation)?
+    if out.access_token.trim().is_empty() { fail .Other("$operation response missing access token") }
+    out
+}
+
+/// Renews the tokens when the access token is about to expire. Returns `.None` when they are still good.
+pub fn codex_refresh(t: CodexTokens, now: i64) -> Option<CodexTokens> needs { http.Client } fails { Fail } {
+    if t.access.trim().is_empty() || t.refresh.trim().is_empty() { fail .SignIn("missing access/refresh token") }
+    if jwt_expiry(t.access) > now + 60 { return .None }
+    let r = codex_tokens([("client_id", CODEX_CLIENT), ("grant_type", "refresh_token"), ("refresh_token", t.refresh.clone())], "token refresh")?
+    .Some(CodexTokens {
+        access: r.access_token
+        refresh: if r.refresh_token.is_empty() { t.refresh.clone() } else { r.refresh_token }
+        id: if r.id_token.is_empty() { t.id.clone() } else { r.id_token }
+    })
+}
+
+priv fn codex_request(path: str, access: str, account: str, agent: str, resets: bool) -> http.ClientRequest fails { Fail } {
+    let headers: Vec<(str, str)> = [("Authorization", "Bearer $access"), ("User-Agent", agent.clone())]
+    if !account.trim().is_empty() { headers.push(("chatgpt-account-id", account.clone())) }
+    if resets { headers.push(("OpenAI-Beta", "codex-1")); headers.push(("originator", "Codex Desktop")) }
+    with_headers(http.ClientRequest.get("https://chatgpt.com/backend-api/wham/$path"), headers)?
+}
+
+/// Usage and banked resets, asked for together. Only usage has to succeed.
+pub fn codex_fetch(access: str, account: str, agent: str) -> (CodexUsage, Option<Resets>) needs { http.Client } fails { Fail } {
+    let replies = http.Client.execute_all([codex_request("usage", access, account, agent, false)?, codex_request("rate-limit-reset-credits", access, account, agent, true)?], 2)
+    let second = replies.pop() ?? fail .Other("banked resets request was not sent")
+    let resets: Option<Resets> = try { .Some(decode<Resets>(checked(move second, "banked resets request")?, "banked resets request")?) } catch { Fail.Http { .. } | Fail.SignIn(_) | Fail.Other(_) => .None }
+    let used = decode<CodexUsage>(checked(replies.pop() ?? fail .Other("usage request was not sent"), "usage request")?, "usage request")?
+    (used, resets)
+}
+
+/// The plan that the usage endpoint reports now.
+pub fn codex_plan(access: str, account: str, agent: str) -> str needs { http.Client } fails { Fail } {
+    text_or(decode<CodexUsage>(send(codex_request("usage", access, account, agent, false)?, "usage request")?, "usage request")?.plan_type).trim()
+}
+
+pub fn codex_fetch_resets(access: str, account: str, agent: str) -> Resets needs { http.Client } fails { Fail } {
+    decode<Resets>(send(codex_request("rate-limit-reset-credits", access, account, agent, true)?, "banked resets request")?, "banked resets request")?
+}
+
+@derive(Eq, Show)
+pub struct CodexIdentity { pub email: str = "", pub plan: str = "", pub account_id: str = "" }
+
+priv fn text_claim(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(x) { (x.as_str() ?? "").trim() } else { "" }
+}
+
+pub fn codex_identity(id_token: str) -> CodexIdentity fails { Fail } {
+    let .Some(claims) = jwt_claims(id_token) else { fail .Other("invalid JWT") }
+    let plan = text_claim(claims, "chatgpt_plan_type")
+    let account_id = text_claim(claims, "chatgpt_account_id")
+    if claims.get_view("https://api.openai.com/auth") is .Some(auth) {
+        let p = text_claim(auth, "chatgpt_plan_type")
+        let a = text_claim(auth, "chatgpt_account_id")
+        if !p.is_empty() { plan = p }
+        if !a.is_empty() { account_id = a }
+    }
+    CodexIdentity { email: text_claim(claims, "email"), plan, account_id }
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CodexDevice { pub device_auth_id: str = "", pub user_code: str = "", pub interval: str = "5" }
+@derive(std.Json) priv struct DeviceStart { client_id: str }
+@derive(std.Json) priv struct DevicePoll { device_auth_id: str, user_code: str }
+@derive(std.Json) priv struct DeviceGrant { authorization_code: str = "", code_verifier: str = "" }
+
+pub fn codex_begin() -> CodexDevice needs { http.Client } fails { Fail } {
+    let req = with_headers(http.ClientRequest.post("$CODEX_AUTH/api/accounts/deviceauth/usercode").with_json(DeviceStart { client_id: CODEX_CLIENT }), [("User-Agent", USER_AGENT)])?
+    let d = decode<CodexDevice>(send(req, "device auth usercode request")?, "device auth usercode request")?
+    if d.interval.trim().is_empty() { d.interval = "5" }
+    if d.device_auth_id.trim().is_empty() || d.user_code.trim().is_empty() { fail .Other("device auth response missing required fields") }
+    d
+}
+
+/// Polls once. `.None` means the user has not approved the code yet.
+pub fn codex_poll(session: str, user_code: str) -> Option<CodexTokens> needs { http.Client } fails { Fail } {
+    let req = with_headers(http.ClientRequest.post("$CODEX_AUTH/api/accounts/deviceauth/token").with_json(DevicePoll { device_auth_id: session.clone(), user_code: user_code.clone() }), [("User-Agent", USER_AGENT)])?
+    let reply = send(req, "device auth polling") catch {
+        Fail.Http { status, .. } if status == 403 || status == 404 => return .None
+        _ => ?
+    }
+    let grant = decode<DeviceGrant>(reply, "device auth polling")?
+    if grant.authorization_code.trim().is_empty() || grant.code_verifier.trim().is_empty() {
+        fail .Other("device auth token response missing authorization code or code verifier")
+    }
+    .Some(codex_exchange(grant.authorization_code, "$CODEX_AUTH/deviceauth/callback", grant.code_verifier)?)
+}
+
+/// Turns an authorization code into tokens.
+pub fn codex_exchange(code: str, redirect: str, verifier: str) -> CodexTokens needs { http.Client } fails { Fail } {
+    let t = codex_tokens([("client_id", CODEX_CLIENT), ("code", code.clone()), ("code_verifier", verifier.clone()), ("grant_type", "authorization_code"), ("redirect_uri", redirect.clone())], "token exchange")?
+    if t.id_token.trim().is_empty() || t.refresh_token.trim().is_empty() { fail .Other("token exchange response missing required tokens") }
+    CodexTokens { access: t.access_token, refresh: t.refresh_token, id: t.id_token }
+}
+
+/// The sign-in page of the browser flow, which returns to `redirect` on this machine.
+pub fn codex_browser_url(redirect: str, challenge: str, state: str) -> str {
+    let url = "$CODEX_AUTH/oauth/authorize?"
+    for (k, v) in [
+        ("response_type", "code"), ("client_id", CODEX_CLIENT), ("redirect_uri", redirect.clone()),
+        ("scope", "openid profile email offline_access api.connectors.read api.connectors.invoke"), ("code_challenge", challenge.clone()), ("code_challenge_method", "S256"),
+        ("id_token_add_organizations", "true"), ("codex_cli_simplified_flow", "true"), ("state", state.clone()), ("originator", "codex_cli_rs"),
+    ] {
+        if !url.ends_with("?") { url.push("&") }
+        url.push("$k=")
+        std.url.encode_component(mut url, v)
+    }
+    url
+}

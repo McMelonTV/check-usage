@@ -1,0 +1,189 @@
+namespace check_usage
+
+priv fn sample(id: str, name: str, provider: str, used: f64) -> usage.UsageResult {
+    usage.UsageResult {
+        account: usage.Account { id: id.clone(), name: name.clone(), provider: provider.clone(), plan_type: "Pro" }
+        fetched_at_epoch_millis: .Some(1_000_000_000)
+        metrics: [
+            usage.Metric { kind: "percentage", slot: "session", label: "5h", used_percent: .Some(used), reset_at: .Some(1_007_200) }
+            usage.Metric { kind: "percentage", slot: "weekly", label: "7d", used_percent: .Some(20.0), reset_at: .Some(1_260_000) }
+        ]
+    }
+}
+
+priv fn filled() -> Dash {
+    let d = Dash { clock_ms: 1_000_000_000 }
+    let _ = d.refresh()
+    let _ = d.apply(.Loaded { results: [sample("c1", "Work", "codex", 40.0), sample("a1", "Home", "claude", 100.0)], at: 1_000_000 })
+    d
+}
+
+priv fn shown(d: Dash, cols: u16, rows: u16) -> str needs { std.sys.Clock } {
+    let app = tui.TestApp.new<Msg>(cols, rows)
+    let _ = app.draw { mut v => draw_dash(d, mut v) }
+    app.text()
+}
+
+test "the usage tab lists accounts by provider with bars and times" {
+    provide { std.sys.Host } {
+    let text = shown(filled(), 124, 30)
+    assert text.contains("AI USAGE")
+    assert text.contains("ACCOUNT")
+    assert (text.find("Home") ?? 999_999) < (text.find("Work") ?? 0)
+    assert text.contains("100%")
+    assert text.contains("━")
+    assert text.contains("2h · ")
+    }
+}
+
+test "no line is wider than the screen" {
+    let d = filled()
+    d.settings.compact_mode = true
+    for tab in TABS {
+        d.tab = tab
+        provide { std.sys.Host } {
+            for l in screen(d, 98, 24, inks(.Dark, "default")) {
+                let n: u64 = 0
+                for s in l.spans { n += s.text.str_width() }
+                assert n == l.width
+                assert n <= 98
+            }
+        }
+    }
+}
+
+test "a small terminal asks for more room" {
+    provide { std.sys.Host } { assert shown(filled(), 80, 24).contains("Resize to at least 102×12.")
+    }
+}
+
+test "keys move, switch tabs and quit" {
+    let d = filled()
+    assert d.press("down") == .Draw
+    assert d.cursors[0] == 1
+    let _ = d.press("down")
+    assert d.cursors[0] == 1
+    let _ = d.press("tab")
+    assert d.press("right") == .Do(.Resets("a1"))
+    assert d.tab == .Resets
+    assert d.press("q") == .Quit
+}
+
+test "removing asks twice, and moving away cancels it" {
+    let d = filled()
+    assert d.press("d") == .Draw
+    assert d.notice == "Press d again to remove Home"
+    let _ = d.press("down")
+    assert d.press("d") == .Draw
+    assert d.press("d") == .Do(.Remove { account: "c1", name: "Work" })
+}
+
+test "renaming edits the name and sends it" {
+    provide { std.sys.Host } {
+    let d = filled()
+    let _ = d.press("e")
+    assert d.editing
+    assert shown(d, 124, 30).contains("Rename account")
+    assert d.edit(.Key { code: '2', mods: 0, kind: terminal.KEY_PRESS }, "") == .Draw
+    assert d.edit(.Key { code: terminal.KEY_ENTER, mods: 0, kind: terminal.KEY_PRESS }, "") == .Do(.Rename { account: "a1", name: "Home2" })
+    }
+}
+
+test "a failed refresh keeps the readings and says so" {
+    provide { std.sys.Host } {
+    let d = filled()
+    let _ = d.refresh()
+    let _ = d.apply(.LoadFailed { message: "server is off" })
+    let text = shown(d, 124, 30)
+    assert text.contains("Refresh failed · server is off · showing last update")
+    assert text.contains("Work")
+    }
+}
+
+test "automatic refresh follows its setting" {
+    let d = filled()
+    assert d.apply(.Tick(1_000_019_000)) == .Nothing
+    assert d.apply(.Tick(1_000_060_000)) == .Do(.Refresh { force: false, version: 0 })
+    let off = filled()
+    off.settings.auto_refresh_seconds = 0
+    assert off.apply(.Tick(1_009_000_000)) == .Draw
+}
+
+test "settings change by key and by click" {
+    provide { std.sys.Host } {
+    let d = filled()
+    let _ = d.open(.Settings)
+    let _ = d.press("space")
+    assert d.settings.usage_display == "remaining"
+    let app = tui.TestApp.new<Msg>(124, 30)
+    let _ = app.draw { mut v => draw_dash(d, mut v) }
+    // The right end of the second setting, "Bar fill".
+    let hit = app.click(120, 7)
+    assert hit.is_some()
+    if hit is .Some(i) { let _ = d.apply(app.rt.view.msgs[i].clone()) }
+    assert d.settings.bar_fill == "right"
+    }
+}
+
+test "clicking an account selects it" {
+    provide { std.sys.Host } {
+    let d = filled()
+    let app = tui.TestApp.new<Msg>(124, 30)
+    let _ = app.draw { mut v => draw_dash(d, mut v) }
+    let hit = app.click(10, 9)
+    if hit is .Some(i) { let _ = d.apply(app.rt.view.msgs[i].clone()) }
+    assert d.cursors[0] == 1
+    }
+}
+
+test "bars fill the space they are given" {
+    let k = inks(.Dark, "default")
+    let s = usage.Settings {}
+    let b = bar(50.0, "2h", 20, s, false, false, k)
+    assert b.width == 20
+    s.bar_order = "reset_percent_bar"
+    s.show_bar = false
+    assert bar(50.0, "2h", 20, s, false, false, k).width == 6
+}
+
+test "unknown settings fall back to the defaults" {
+    let s = (std.json.decode<usage.Settings>("{\"usage_display\":\"x\",\"auto_refresh_seconds\":7,\"compact_mode\":true}") ?? usage.Settings {}).fixed()
+    assert s == usage.Settings { compact_mode: true }
+    s.change(7, -1)
+    assert s.auto_refresh_seconds == 30
+}
+
+test "the list keeps the selection on screen" {
+    assert visible([3, 3, 3, 3], 3, 6) == (2, 4)
+    assert visible([3, 3, 3, 3], 0, 7) == (0, 2)
+}
+
+test "a banked reset is claimed in two steps, and double-clicks count" {
+    let d = filled()
+    let _ = d.open(.Resets)
+    let c = usage.ResetCredit { status: "available", title: "Weekly" }
+    let _ = d.apply(.GotResets { account: "a1", credits: usage.ResetCredits { available_count: 1, credits: [c.clone(), usage.ResetCredit { status: "redeemed", expires_at: "2030-01-01T00:00:00Z" }] } })
+    let _ = d.press("enter")
+    let _ = d.apply(.GotResets { account: "a1", credits: usage.ResetCredits { available_count: 1, credits: [c.clone()] } })
+    let _ = d.press("enter")
+    assert d.notice == "Press Enter again to confirm claim"
+    let _ = d.press("enter")
+    assert d.notice == "Confirmed — reset claiming is not connected yet"
+    let _ = d.open(.Usage)
+    let _ = d.apply(.Pick(1))
+    assert d.notice == ""
+    let _ = d.apply(.Pick(1))
+    assert d.notice == ASK_LOGIN
+}
+
+test "r refreshes at once, and an older refresh that ends later is dropped" {
+    let d = filled()
+    let _ = d.refresh()
+    let _ = d.press("tab")
+    assert d.press("r") == .Do(.Refresh { force: true, version: 1 })
+    assert d.press("r") == .Nothing
+    assert d.apply(.Loaded { results: [], at: 1, version: 0 }) == .Nothing
+    assert d.loading && !d.rows.is_empty()
+    let _ = d.apply(.Loaded { results: [], at: 1, notice: "limited", version: 1 })
+    assert !d.loading && d.rows.is_empty() && d.notice == "limited"
+}

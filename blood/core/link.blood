@@ -1,0 +1,87 @@
+/// Server origins and pairing links.
+namespace usage
+
+/// A message that is safe to show to the user.
+@derive(Eq, Show)
+pub struct Refused { pub message: str }
+
+@derive(Eq, Show)
+pub struct Invite { pub origin: str, pub code: str }
+
+priv const BAD_ORIGIN: str = "server URL must be an origin without credentials, path, query, or fragment"
+
+pub fn private_ip(host: str) -> bool {
+    let bare = if host.starts_with("[") && host.ends_with("]") { host[1..host.len() - 1].clone() } else { host.clone() }
+    match (std.sys.IpAddr.parse(bare) catch { _ => return false }) {
+        // 127.0.0.0/8 and Tailscale's 100.64.0.0/10.
+        .V4(ip) => ip.addr >> 24 == 127 || ip.addr >> 22 == 0x6440_0000 >> 22
+        // ::1 and Tailscale's fd7a:115c:a1e0::/48.
+        .V6(ip) => (ip.hi == 0 && ip.lo == 1) || ip.hi >> 16 == 0xfd7a_115c_a1e0
+    }
+}
+
+/// Accepts HTTPS origins, and plain HTTP only on loopback or an explicit Tailscale IP.
+pub fn validate_url(address: str) -> str fails { Refused } {
+    let u = std.url.parse(address.trim()) catch { _ => fail Refused { message: BAD_ORIGIN } }
+    let bare = u.host.len() > 0 && u.userinfo.is_empty() && u.query.is_none() && u.fragment.is_none()
+        && (u.path.is_empty() || u.path == "/")
+    if !bare { fail Refused { message: BAD_ORIGIN } }
+    if u.scheme != "https" && !(u.scheme == "http" && (u.host == "localhost" || private_ip(u.host))) {
+        fail Refused { message: "use HTTPS, or HTTP on an explicit loopback/Tailscale IP" }
+    }
+    u.origin()
+}
+
+priv fn code_of(code: str) -> str fails { Refused } {
+    let c = code.trim()
+    if c.is_empty() { fail Refused { message: "pairing code cannot be empty" } }
+    c
+}
+
+/// `check-usage://pair?url=...&code=...`
+pub fn format_invite(server: str, code: str) -> str fails { Refused } {
+    let origin = validate_url(server)?
+    let c = code_of(code)?
+    let out = "check-usage://pair?url="
+    std.url.encode_form(mut out, origin)
+    out.push("&code=")
+    std.url.encode_form(mut out, c)
+    out
+}
+
+/// `https://server/pair#code=...`. The fragment keeps the code out of requests and logs.
+pub fn format_web_invite(server: str, code: str) -> str fails { Refused } {
+    let out = validate_url(server)?
+    let c = code_of(code)?
+    out.push("/pair#code=")
+    std.url.encode_form(mut out, c)
+    out
+}
+
+/// Reads either link form. Returns `.None` for anything that is not a pairing link.
+pub fn parse_invite(input: str) -> Option<Invite> fails { Refused } {
+    let text = input.trim()
+    let lower = std.text.ascii_lower_str(text)
+    if lower.starts_with("check-usage://") {
+        let u = std.url.parse(text) catch { _ => fail Refused { message: "invalid pairing link" } }
+        if std.text.ascii_lower_str(u.host) != "pair" { fail Refused { message: "invalid pairing link" } }
+        let query = u.query ?? ""
+        let raw = (std.url.query_param(query, "url") ?? "").trim()
+        let code = (std.url.query_param(query, "code") ?? "").trim()
+        if raw.is_empty() || code.is_empty() { fail Refused { message: "pairing link is missing server URL or code" } }
+        return .Some(Invite { origin: validate_url(raw)?, code })
+    }
+    if !lower.starts_with("https://") && !lower.starts_with("http://") { return .None }
+    let u = std.url.parse(text) catch { _ => return .None }
+    let path = if u.path.ends_with("/") { u.path[0..u.path.len() - 1].clone() } else { u.path.clone() }
+    if !path.ends_with("/pair") { return .None }
+    if !u.userinfo.is_empty() { fail Refused { message: "invalid pairing link" } }
+    let code = (std.url.query_param(u.fragment ?? "", "code") ?? "").trim()
+    if code.is_empty() { code = (std.url.query_param(u.query ?? "", "code") ?? "").trim() }
+    if code.is_empty() { fail Refused { message: "pairing link is missing pairing code" } }
+    let prefix = path[0..path.len() - 5].clone()
+    if !prefix.is_empty() {
+        fail Refused { message: "pairing link points at a server path ($prefix); the server URL must be an origin like https://host[:port]" }
+    }
+    .Some(Invite { origin: validate_url(u.origin())?, code })
+}

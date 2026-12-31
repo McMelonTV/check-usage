@@ -1,0 +1,122 @@
+/// Display settings. The file and its fields are shared with the Go client.
+namespace usage
+
+pub const BAR_ORDERS: [str; 6] = ["bar_percent_reset", "bar_reset_percent", "percent_bar_reset", "percent_reset_bar", "reset_bar_percent", "reset_percent_bar"]
+pub const COLOR_THEMES: [str; 3] = ["default", "colorblind", "monochrome"]
+pub const REFRESH_CHOICES: [i64; 5] = [0, 30, 60, 300, 900]
+pub const SETTING_COUNT: u64 = 11
+/// The first setting of the lab category.
+pub const LAB_START: u64 = 9
+
+@derive(std.Json, Eq, Show)
+pub struct Settings {
+    pub usage_display: str = "used"
+    pub bar_fill: str = "left"
+    pub bar_order: str = "bar_percent_reset"
+    pub show_bar: bool = true
+    pub show_percent: bool = true
+    pub show_reset: bool = true
+    pub color_theme: str = "default"
+    pub auto_refresh_seconds: i64 = 60
+    pub compact_mode: bool = false
+    pub usage_layout: str = "list"
+    /// Lab settings opt in to experimental features.
+    pub lab_tiles: bool = false
+    pub lab_cards: bool = false
+}
+
+priv fn one_of(value: str, choices: [str]) -> bool { choices.any({ c => c == value }) }
+
+/// Replaces values this version does not know with their defaults.
+pub fn Settings.fixed(move s: Settings) -> Settings {
+    if s.usage_display != "remaining" { s.usage_display = "used" }
+    if s.bar_fill != "right" { s.bar_fill = "left" }
+    if !one_of(s.bar_order, BAR_ORDERS) { s.bar_order = "bar_percent_reset" }
+    if !one_of(s.color_theme, COLOR_THEMES) { s.color_theme = "default" }
+    if !REFRESH_CHOICES.any({ n => n == s.auto_refresh_seconds }) { s.auto_refresh_seconds = 60 }
+    if !s.layouts().contains(s.usage_layout) { s.usage_layout = "list" }
+    s
+}
+
+/// The list and the lab layouts that are turned on.
+pub fn Settings.layouts(s: Settings) -> Vec<str> {
+    let all: Vec<str> = ["list"]
+    if s.lab_tiles { all.push("tiles") }
+    if s.lab_cards { all.push("cards") }
+    all
+}
+
+/// Moves the Usage tab to its next layout. Returns false when there is only the list.
+pub fn Settings.next_layout(mut s: Settings) -> bool {
+    let all = s.layouts()
+    if all.len() < 2 { return false }
+    s.usage_layout = next_text(s.usage_layout, all, 1)
+    true
+}
+
+pub fn settings_path(connection: str) -> str { std.path.join(std.path.parent(connection) ?? ".", "client-display/settings.json") }
+
+pub fn load_settings(path: str) -> Settings needs { std.sys.Fs } {
+    (from_json<Settings>(std.sys.Fs.read_text(path) ?? "{}") ?? Settings {}).fixed()
+}
+
+/// Settings of the machine that holds `accounts_file`, for its local API.
+pub fn local_settings_path(accounts_file: str) -> str { std.path.join(std.path.parent(accounts_file) ?? ".", "settings.json") }
+
+priv fn turn(at: u64, by: i64, count: u64) -> u64 { ((at.to_i64() + by + count.to_i64()) % count.to_i64()).to_u64() }
+
+priv fn next_text(value: str, choices: [str], by: i64) -> str {
+    for i in 0..choices.len() { if choices[i] == value { return choices[turn(i, by, choices.len())].clone() } }
+    choices[0].clone()
+}
+
+/// Moves one setting to its next (`by` 1) or previous (`by` -1) value.
+pub fn Settings.change(mut s: Settings, item: u64, by: i64) {
+    match item {
+        0 => s.usage_display = if s.usage_display == "used" { "remaining" } else { "used" }
+        1 => s.bar_fill = if s.bar_fill == "left" { "right" } else { "left" }
+        2 => s.bar_order = next_text(s.bar_order, BAR_ORDERS, by)
+        3 => s.show_percent = !s.show_percent
+        4 => s.show_reset = !s.show_reset
+        5 => s.show_bar = !s.show_bar
+        6 => s.color_theme = next_text(s.color_theme, COLOR_THEMES, by)
+        7 => {
+            for i in 0..REFRESH_CHOICES.len() {
+                if REFRESH_CHOICES[i] == s.auto_refresh_seconds { s.auto_refresh_seconds = REFRESH_CHOICES[turn(i, by, REFRESH_CHOICES.len())]; break }
+            }
+        }
+        8 => s.compact_mode = !s.compact_mode
+        9 => s.lab_tiles = !s.lab_tiles
+        _ => s.lab_cards = !s.lab_cards
+    }
+    if !s.layouts().contains(s.usage_layout) { s.usage_layout = "list" }
+}
+
+priv fn on_off(on: bool) -> str { if on { "On" } else { "Off" } }
+
+/// Label, current value and explanation of one setting.
+pub fn Settings.describe(s: Settings, item: u64) -> (str, str, str) {
+    match item {
+        0 => ("Usage bars", if s.usage_display == "used" { "Used" } else { "Remaining" }, "Choose which side of each limit the bars represent.")
+        1 => ("Bar fill", if s.bar_fill == "left" { "Left" } else { "Right" }, "Choose which side of the track contains the filled bar.")
+        2 => ("Bar layout", s.bar_order.replace("_", " "), "Choose the order of percent, bar, and reset countdown in the list.")
+        3 => ("Show percent", on_off(s.show_percent), "Show the percentage next to each bar.")
+        4 => ("Show reset", on_off(s.show_reset), "Show the reset countdown next to each bar.")
+        5 => ("Show bar", on_off(s.show_bar), "Show the usage bar itself in the list.")
+        6 => match s.color_theme {
+            "colorblind" => ("Color palette", "Colorblind", "Use blue, orange, and magenta for semantic states.")
+            "monochrome" => ("Color palette", "Monochrome", "Use the interface accent for every semantic state.")
+            _ => ("Color palette", "Default", "Use green, amber, and red for semantic states.")
+        }
+        7 => ("Auto-refresh", match s.auto_refresh_seconds {
+            0 => "Off"
+            30 => "30 seconds"
+            60 => "1 minute"
+            300 => "5 minutes"
+            _ => "15 minutes"
+        }, "Refresh usage automatically after the selected interval.")
+        8 => ("Compact mode", on_off(s.compact_mode), "Hide reset times shown under each account's bars in the list.")
+        9 => ("Tiles view", on_off(s.lab_tiles), "Each account is a tile that fills with its 5-hour limit. Press v on the Usage tab to switch.")
+        _ => ("Cards view", on_off(s.lab_cards), "One box per provider with a row per account. Press v on the Usage tab to switch.")
+    }
+}

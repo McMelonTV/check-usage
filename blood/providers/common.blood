@@ -1,0 +1,152 @@
+namespace providers
+
+pub const USER_AGENT: str = "check-usage/1.0.0"
+/// How long to wait after a 429 without a `Retry-After` header.
+pub const BACKOFF: i64 = 300
+
+/// Plan and limits, in the shape the usage cache stores.
+@derive(std.Json, Eq, Show)
+pub struct Reading {
+    @std.Json(omit_empty: true) pub plan: str = ""
+    pub metrics: Option<Vec<usage.Metric>> = .None
+}
+
+pub fn Reading.list(r: Reading) -> Vec<usage.Metric> { if r.metrics is .Some(m) { m.clone() } else { [] } }
+
+@derive(Eq, Show)
+pub enum Fail {
+    /// The provider answered with an error status. `body` never holds a credential.
+    Http { operation: str, status: u16, body: str, retry_after: i64 }
+    /// The saved credentials are missing or unusable.
+    SignIn(str)
+    Other(str)
+}
+
+pub fn Fail.message(f: Fail) -> str {
+    match f {
+        .Http { operation, status, .. } if operation.starts_with("Cursor /") => "$operation failed (HTTP $status)"
+        .Http { operation, status, body, .. } => "$operation failed: $status ${http.reason(status)}: $body"
+        .SignIn(m) | .Other(m) => m.clone()
+    }
+}
+
+/// Seconds to wait when the provider is limiting requests.
+pub fn Fail.delay(f: Fail) -> Option<i64> {
+    if f is .Http { status, retry_after, .. } && status == 429 { .Some(std.num.max(retry_after, BACKOFF)) } else { .None }
+}
+
+/// Whether the user has to sign in again.
+pub fn Fail.needs_sign_in(f: Fail) -> bool {
+    match f {
+        .SignIn(_) => true
+        .Http { operation, status, .. } => status == 401 || status == 403 || (operation.ends_with("token refresh") && status >= 400 && status < 500)
+        .Other(_) => false
+    }
+}
+
+pub fn short_body(text: str) -> str {
+    let t = text.trim()
+    if t.len() > 300 { "${t[0..t.floor_char_boundary(300)]}..." } else { t }
+}
+
+pub fn with_headers(move req: http.ClientRequest, headers: Vec<(str, str)>) -> http.ClientRequest fails { Fail } {
+    let r = move req
+    for (name, value) in headers {
+        r = (move r).with_header(name, value) catch { _ => fail .SignIn("the saved credential contains characters that cannot be sent") }
+    }
+    r
+}
+
+/// Sends one request without following redirects, so a credential never travels to another address.
+/// `secret` drops the error body, for endpoints that may echo credentials.
+pub fn send(req: http.ClientRequest, operation: str, secret: bool = false) -> http.ClientResponse needs { http.Client } fails { Fail } {
+    let limited = req.clone()
+        .with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 20_000, total_ms: 20_000, idle_ms: 20_000 })
+        .with_max_response_bytes(1_048_576)
+    checked(try http.Client.execute(limited), operation, secret)?
+}
+
+/// Applies a `--timeout` in seconds to every request. Zero or less means no limit, as in Go.
+pub layer Timed(seconds: i64): http.Client needs { http.Client } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } { http.Client.open(timed(req, seconds))? }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } { http.Client.read_body(mut handle, max_bytes)? }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } { http.Client.close_body(move handle)? }
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        let all: Vec<http.ClientRequest> = []
+        for r in reqs { all.push(timed(r, seconds)) }
+        http.Client.execute_all(all, max_in_flight)
+    }
+}
+
+priv fn timed(req: http.ClientRequest, seconds: i64) -> http.ClientRequest {
+    let ms: u64 = if seconds > 0 && seconds < 86_400 { seconds.to_u64() * 1_000 } else { 86_400_000 }
+    req.clone().with_timeout(http.ClientTimeout { connect_ms: std.num.min(ms, 30_000), headers_ms: ms, total_ms: ms, idle_ms: ms })
+}
+
+/// Turns a transport failure or an error status into a `Fail`.
+pub fn checked(move sent: Result<http.ClientResponse, http.ClientError>, operation: str, secret: bool = false) -> http.ClientResponse fails { Fail } {
+    let r = match move sent {
+        .Ok(r) => r
+        .Err(e) => fail .Other("$operation failed: ${e.describe()}")
+    }
+    if r.status >= 200 && r.status < 300 { return r }
+    let body = if secret { "" } else { short_body(r.text() ?? "") }
+    fail .Http { operation: operation.clone(), status: r.status, body, retry_after: (r.retry_after_secs() ?? 0).to_i64() }
+}
+
+pub fn decode<T: std.Json>(r: http.ClientResponse, operation: str) -> T fails { Fail } {
+    let text = r.text() catch { _ => fail .Other("decode $operation response: it is not text") }
+    usage.from_json<T>(text) catch { b => fail .Other("decode $operation response: ${b.format()}") }
+}
+
+/// GETs JSON with a bearer key.
+pub fn get_json<T: std.Json>(url: str, key: str, agent: str, operation: str) -> T needs { http.Client } fails { Fail } {
+    decode<T>(send(keyed(url, key, agent)?, operation)?, operation)?
+}
+
+pub fn keyed(url: str, key: str, agent: str) -> http.ClientRequest fails { Fail } {
+    with_headers(http.ClientRequest.get(url), [("Authorization", "Bearer $key"), ("Accept", "application/json"), ("User-Agent", agent.clone())])?
+}
+
+/// Appends `key=value` to a query or form body, with `&` in front unless it is the first pair.
+/// `std.url.push_query` leaves the separator out.
+pub fn push_pair(mut out: str, key: str, value: str) {
+    if !out.is_empty() && !out.ends_with("?") { out.push("&") }
+    std.url.push_query(mut out, key, value)
+}
+
+/// Unix seconds of an RFC 3339 time.
+pub fn unix(text: str) -> Option<i64> {
+    let t = std.time.parse_rfc3339(text.trim()) catch { std.Malformed { .. } => return .None }
+    .Some(t.ns / 1_000_000_000)
+}
+
+/// An owned copy of optional text, or "".
+pub fn text_or(v: Option<str>) -> str { if v is .Some(t) { t.clone() } else { "" } }
+
+pub fn percentage(slot: str, label: str, used: Option<f64>, reset_at: Option<i64>, scope: str = "") -> usage.Metric {
+    let clamped: Option<f64> = if used is .Some(u) { .Some(usage.percent(u)) } else { .None }
+    usage.Metric { kind: "percentage", slot: slot.clone(), label: label.clone(), used_percent: clamped, reset_at, scope: scope.clone() }
+}
+
+pub fn random_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } fails { Fail } {
+    std.sys.Random.bytes(n) catch { _ => fail .Other("the system random source is unavailable") }
+}
+
+pub fn base64url(bytes: [u8]) -> str { std.enc.base64_str(bytes, .UrlNoPad) }
+
+/// The claims of a JWT. The signature is not checked: these are our own saved tokens.
+pub fn jwt_claims(token: str) -> Option<std.json.Value> {
+    let parts = token.split(".")
+    if parts.len() != 3 { return .None }
+    let bytes = std.enc.base64_decode_vec(parts[1], .UrlNoPad) catch { std.Malformed { .. } => return .None }
+    try { .Some(std.json.Value.parse_bytes(bytes)?) } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn jwt_expiry(token: str) -> i64 {
+    let .Some(claims) = jwt_claims(token) else { return 0 }
+    let .Some(exp) = claims.get_view("exp") else { return 0 }
+    if exp.as_i64() is .Some(n) { return n }
+    if exp.as_f64() is .Some(f) { return if f > 0.0 && f < 1.0e15 { f.to_i64() } else { 0 } }
+    std.num.parse_i64(exp.as_str() ?? "") ?? 0
+}

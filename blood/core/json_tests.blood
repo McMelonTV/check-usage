@@ -1,0 +1,29 @@
+namespace usage
+
+@derive(std.Json, Eq, Show) priv struct Sample { title: str = "", count: i64 = 0, tags: Vec<str> = [] }
+
+test "null counts as missing, and the last of repeated members wins" {
+    assert from_json<Sample>(r#"{"title":null,"count":3,"tags":null}"#)? == Sample { count: 3 }
+    assert from_json<Sample>(r#"{"title":"a","title":"b\n","tags":["x",null]}"#)? == Sample { title: "b\n", tags: ["x"] }
+    assert from_json<Sample>("null")? == Sample {}
+    assert (try from_json<Sample>(r#"{"count":"3"}"#)).is_err()
+    assert (try from_json<Sample>("{")).is_err()
+}
+
+test "an object with very many members stays cheap" {
+    // The null makes the first decoder give up, so the tidying runs.
+    let text = "{\"title\":null,"
+    for i in 0..60_000u64 { if i > 0 { text.push(",") }; text.push("\"k$i\":1,\"a\":1") }
+    text.push("}")
+    provide { std.sys.Host } {
+        let start = std.sys.Clock.now()
+        assert from_json<Sample>(text)? == Sample {}
+        // Comparing every member with every other one took close to a minute.
+        assert std.sys.Clock.now() - start < 5_000_000_000
+    }
+}
+
+test "quoted text cannot control the terminal" {
+    assert quoted("a\"b\\c") == r#""a\"b\\c""#
+    assert quoted("\x1b[31m\n日本") == r#""\x1b[31m\n日本""#
+}

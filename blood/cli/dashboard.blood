@@ -1,0 +1,115 @@
+/// Runs the terminal dashboard: the screen on this thread, server calls on three others.
+namespace check_usage
+
+priv fn run_job(job: Job, c: usage.Connection, connection: str, seconds: i64) -> Msg needs { http.Client, std.sys.Clock, std.sys.Fs } {
+    match job {
+        .Refresh { force, version } => try {
+            let (results, forced) = if force { usage.force_usage(c, seconds)? } else { (usage.fetch_usage(c, true, seconds)?, false) }
+            usage.save_results(usage.results_path(connection), c.server_id, results)
+            let notice = if !force { "" } else if forced { limit_notice(results, wall_ms()) } else { "Update the usage server to refresh on demand; it kept its minimum intervals." }
+            .Loaded { results, at: server.now_seconds(), notice, version }
+        } catch { usage.Refused { message } => .LoadFailed { message, version } }
+        .Resets(account) => try {
+            let r = usage.fetch_resets(c, account, seconds)?
+            .GotResets { account: account.clone(), credits: if r.credits is .Some(x) { x.clone() } else { usage.ResetCredits {} } }
+        } catch { usage.Refused { message } => .ResetsFailed { account: account.clone(), message } }
+        .Rename { account, name } => try { usage.rename_account(c, account, name, seconds)?; .Changed("Shared account renamed") }
+            catch { usage.Refused { message } => .ChangeFailed(message) }
+        .Remove { account, name } => try { usage.remove_account(c, account, seconds)?; .Changed("Removed shared account $name") }
+            catch { usage.Refused { message } => .ChangeFailed(message) }
+        .Save(settings) => try { usage.save_private(usage.settings_path(connection), usage.pretty(settings))?; .Saved }
+            catch { std.sys.IoError { path, .. } => .ChangeFailed("could not write $path") }
+    }
+}
+
+/// Names the accounts a forced refresh could not read because their provider is limiting requests.
+priv fn limit_notice(results: Vec<usage.UsageResult>, now_ms: i64) -> str needs { std.sys.Clock } {
+    let limited = results.filter { r => (r.rate_limited_until_epoch_millis ?? 0) > now_ms }
+    if limited.is_empty() { return "" }
+    let first = std.i64.MAX
+    for r in limited { first = std.num.min(first, r.rate_limited_until_epoch_millis ?? first) }
+    let until = local_text(first / 1000, "%H:%M:%S")
+    if limited.len() == 1 { "${limited[0].account.name} is rate limited by its provider until $until" }
+    else { "${limited.len()} accounts are rate limited by their providers, the first until $until" }
+}
+
+priv fn work_jobs(jobs: std.sync.Channel<Job>, inbox: std.sync.Channel<Msg>, waker: terminal.Waker, c: usage.Connection, connection: str, seconds: i64)
+    needs { http.Client, std.sys.Clock, std.sys.Fs, terminal.TermWakeSys } {
+    loop {
+        let job = jobs.recv() catch { std.sync.ChannelClosed { .. } => return }
+        if inbox.send(run_job(job, c, connection, seconds)) is .Err(_) { return }
+        let _ = waker.wake()
+    }
+}
+
+priv fn wall_ms() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000 }
+
+/// Sends the time ten times a second, for the spinner, countdowns and automatic refresh.
+priv fn keep_time(inbox: std.sync.Channel<Msg>, waker: terminal.Waker) needs { std.sys.Clock, terminal.TermWakeSys } {
+    loop {
+        std.time.sleep(std.time.millis(100))
+        if inbox.send(.Tick(wall_ms())) is .Err(_) { return }
+        let _ = waker.wake()
+    }
+}
+
+priv fn act(jobs: std.sync.Channel<Job>, move step: Step) -> tui.Action {
+    match move step {
+        .Nothing => .None
+        .Draw => .Redraw
+        .Quit => .Quit
+        .Do(job) => { let _ = jobs.try_send(move job); .Redraw }
+    }
+}
+
+pub fn dashboard(c: usage.Connection, path: str, seconds: i64)
+    needs { http.Client, std.os.ExitCleanup, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys }
+    fails { Stop } {
+    let d = Dash { settings: usage.load_settings(usage.settings_path(path)), clock_ms: wall_ms(), zones: zone_names(server.now_seconds()) }
+    // Show the last known readings right away, marked as old. They are replaced within seconds.
+    d.rows = usage.rows_from(usage.saved_results(usage.results_path(path), c.server_id), wall_ms())
+    for r in mut d.rows { r.stale = true }
+    let config = tui.RunConfig { title: "AI usage" }
+    let rt = tui.Runtime.new<Msg>(120, 40, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    // Keep the terminal's own background, and follow it between dark and light colors.
+    rt.set_ground_follow(true)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let waker = wake.waker()
+    let inbox = std.sync.Channel.new<Msg>(64)
+    defer std.sync.Channel.release(move inbox)
+    let jobs = std.sync.Channel.new<Job>(16)
+    defer std.sync.Channel.release(move jobs)
+    let status = 0i32
+    scope {
+        let slow = fork { work_jobs(jobs, inbox, waker, c, path, seconds) }
+        let quick = fork { work_jobs(jobs, inbox, waker, c, path, seconds) }
+        // A forced refresh may start while an automatic one still runs.
+        let spare = fork { work_jobs(jobs, inbox, waker, c, path, seconds) }
+        let clock = fork { keep_time(inbox, waker) }
+        let _ = act(jobs, d.refresh())
+        status = tui.run(
+            mut rt, mut d, config, wake, inbox,
+            { mut s, mut v => s.cols = v.width().to_u64(); s.lines = v.height().to_u64(); draw_dash(s, mut v) },
+            { mut s, move msg => act(jobs, s.apply(move msg)) },
+            { mut s, ev, rx =>
+                if s.editing {
+                    let pasted = if ev is .Paste { span } { std.text.from_utf8_lossy(rx[span.off.to_u64()..(span.off + span.len).to_u64()]) } else { "" }
+                    return act(jobs, s.edit(ev, pasted))
+                }
+                if ev is .Mouse { kind, .. } {
+                    let key = if kind == terminal.MOUSE_SCROLL_UP { "up" } else if kind == terminal.MOUSE_SCROLL_DOWN { "down" } else { "" }
+                    return act(jobs, s.wheel(key))
+                }
+                act(jobs, s.press(key_name(ev)))
+            },
+        )
+        std.sync.Channel.close(jobs)
+        std.sync.Channel.close(inbox)
+        slow.cancel()
+        quick.cancel()
+        spare.cancel()
+        clock.cancel()
+    }
+    if status != 0 { fail .Error("the terminal stopped responding") }
+}

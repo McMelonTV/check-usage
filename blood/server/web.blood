@@ -1,0 +1,314 @@
+/// The HTTP interface for paired devices.
+namespace server
+
+priv const QUOTA_WAIT_MS: i64 = 8_000
+/// Requests answered at once. They mostly wait for providers, so this is far more than the number of cores.
+priv const WORKERS: u64 = 64
+/// Reports that may wait for a refresh at once. Others show the last reading right away, so one
+/// device cannot take every worker.
+priv const QUOTA_WAITERS: u64 = 16
+priv const QUOTA_MAX_AGE: i64 = 900
+priv const HTML_POLICY: str = "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'"
+
+/// Asks the background task for a refresh.
+pub shareable service Refresher {
+    /// Returns the value `finished` reaches when the refresh is done.
+    fn request() -> u64;
+    fn finished() -> u64;
+    /// Takes one of the places for waiting reports. Returns false when all are taken.
+    fn enter() -> bool;
+    fn leave();
+}
+
+/// Shares two counts with the background task: the refresh that is wanted, and the refreshes that are done.
+pub layer Refresher.Task(move wanted: std.sync.Shared<std.sync.Atomic<u64>>, move done: std.sync.Shared<std.sync.Atomic<u64>>): Refresher {
+    let waiting: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new(std.sync.Atomic.new<u64>(0))
+    fn request() -> u64 {
+        let next = std.sync.Shared.with(done, { d => d.load(.Acquire) }) + 1
+        std.sync.Shared.with(wanted, { w => w.store(next, .Release) })
+        next
+    }
+    fn finished() -> u64 { std.sync.Shared.with(done, { d => d.load(.Acquire) }) }
+    fn enter() -> bool {
+        let before = std.sync.Shared.with(waiting, { w => w.fetch_add(1, .AcqRel) })
+        if before >= QUOTA_WAITERS { let _ = std.sync.Shared.with(waiting, { w => w.fetch_sub(1, .AcqRel) }); return false }
+        true
+    }
+    fn leave() { let _ = std.sync.Shared.with(waiting, { w => w.fetch_sub(1, .AcqRel) }) }
+}
+
+/// The parts of a request that this server looks at.
+pub struct Incoming {
+    pub method: http.Method = .Get
+    pub path: str = ""
+    pub query: str = ""
+    pub origin: bool = false
+    pub json: bool = true
+    pub token: str = ""
+    pub body: Vec<u8> = []
+}
+
+@derive(std.Json) @std.Json(deny_unknown_fields: true) priv struct PairBody { code: str = "" }
+@derive(std.Json) priv struct Info { server_id: str, protocol_version: str = PROTOCOL, device: Device }
+@derive(std.Json) priv struct ProviderInfo { id: str, name: str, reset_credits: bool }
+@derive(std.Json) priv struct Hello { protocol_version: str = PROTOCOL, server_id: str, methods: Vec<str>, access: str }
+
+/// The report T3 Code reads. One invalid entry makes it reject the whole report.
+@derive(std.Json, Eq, Show)
+pub struct QuotaWindow {
+    pub id: str
+    pub kind: str
+    pub label: str
+    @std.Json(rename: "usedPercent") pub used: f64
+    @std.Json(rename: "resetsAt", omit_empty: true) pub resets_at: str = ""
+}
+@derive(std.Json, Eq, Show) pub struct QuotaAccount { pub id: str, pub label: str, pub windows: Vec<QuotaWindow> = [] }
+@derive(std.Json, Eq, Show) priv struct QuotaReport { version: u64 = 1, accounts: Vec<QuotaAccount> }
+
+pub fn quota_for(r: usage.UsageResult, now: i64) -> QuotaAccount {
+    let provider = usage.provider_name(r.account.provider)
+    let label = r.account.name.trim()
+    if label.is_empty() { label = provider.clone() }
+    else if !std.text.ascii_lower_str(label).contains(std.text.ascii_lower_str(provider)) { label = "$label · $provider" }
+    if r.metrics.is_empty() { label.push(" (unavailable)") }
+    else if now - (r.fetched_at_epoch_millis ?? 0) / 1000 > QUOTA_MAX_AGE { label.push(" (outdated)") }
+    let windows: Vec<QuotaWindow> = []
+    for i in 0..r.metrics.len() {
+        let m = r.metrics[i].clone()
+        let .Some(used) = m.used_percent else { continue }
+        if m.kind != "percentage" { continue }
+        // A scoped limit really has its column's length only when its label says so, as in "GEMINI WEEKLY".
+        let real = m.scope.is_empty() || std.text.ascii_lower_str(m.label).ends_with(" ${m.slot}")
+        windows.push(QuotaWindow {
+            id: "${m.slot}-$i"
+            kind: if real { m.slot.clone() } else { "other" }
+            label: if m.scope.is_empty() { providers.capitalized(m.slot) } else if real { "${m.scope} ${m.slot}" } else { m.scope.clone() }
+            used: usage.percent(used)
+            resets_at: if m.reset_at is .Some(at) { providers.rfc3339(at) } else { "" }
+        })
+    }
+    QuotaAccount { id: r.account.id.clone(), label, windows }
+}
+
+/// Every account's limits. Accounts still refreshing after the wait show their last reading.
+priv fn quota(v: Vault) -> http.Response needs { http.Client, Native, Refresher, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let want = Refresher.request()
+    let deadline = std.sys.Clock.now() + QUOTA_WAIT_MS.to_u64() * 1_000_000
+    if Refresher.enter() {
+        while Refresher.finished() < want && std.sys.Clock.now() < deadline { std.time.sleep(std.time.millis(50)) }
+        Refresher.leave()
+    }
+    let results = v.usage("", false) catch { usage.Refused { .. } => return denied(500, "{\"error\":\"cannot read server accounts\"}") }
+    let accounts: Vec<QuotaAccount> = []
+    // Same order as everywhere else: by provider, then by name.
+    results.sort_by { a, b =>
+        let p = std.text.ascii_lower_str(usage.provider_name(a.account.provider)).cmp(std.text.ascii_lower_str(usage.provider_name(b.account.provider)))
+        if p is .Equal { std.text.ascii_lower_str(a.account.name).cmp(std.text.ascii_lower_str(b.account.name)) } else { p }
+    }
+    for r in results { accounts.push(quota_for(r, now_seconds())) }
+    http.Response.json(200, QuotaReport { accounts })
+}
+
+priv fn raw_json(text: str) -> http.Response { http.Response.text(200, text.clone()).with_content_type("application/json") }
+priv fn denied(status: u16, text: str) -> http.Response { http.Response.text(status, "$text\n").with_content_type("text/plain; charset=utf-8") }
+priv fn nothing_at(status: u16) -> http.Response { http.Response.text(status, "").with_content_type("application/json") }
+priv fn unauthorized() -> http.Response { nothing_at(401).with_header("WWW-Authenticate", "Bearer") }
+
+/// Provider errors can repeat what a provider sent, so network clients get advice instead.
+priv fn tidy(method: str, result: str) -> str {
+    if method != "usage.get" { return result.clone() }
+    let list = std.json.decode<Vec<usage.UsageResult>>(result) catch { std.json.Bad { .. } => return "[]" }
+    for r in mut list { if !r.error.is_empty() { r.error = "Provider usage unavailable; check its login or adapter on the server." } }
+    std.json.encode(list)
+}
+
+priv fn rpc(c: Config, device: Device, body: [u8]) -> http.Response
+    needs { http.Client, Native, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks } {
+    let r = parse_rpc(body, true) catch { std.json.Bad { .. } => return denied(400, "invalid JSON-RPC request") }
+    let read = match r.method { "rpc.discover" | "providers.list" | "accounts.list" | "usage.get" | "resets.get" => true, _ => false }
+    let change = r.method == "accounts.rename" || r.method == "accounts.remove"
+    if !read && !(change && device.access == "write") { return denied(403, "method is not permitted for this device") }
+    if r.version != "2.0" || r.id.is_empty() { return denied(400, "JSON-RPC 2.0 with an id is required") }
+    if r.method == "providers.list" {
+        let all: Vec<ProviderInfo> = []
+        for id in ["codex", "claude", "opencode-go", "deepseek", "fireworks", "vercel", "cursor", "antigravity"] { all.push(ProviderInfo { id: id.clone(), name: usage.provider_name(id), reset_credits: usage.supports_resets(id) }) }
+        return raw_json(rpc_ok(r.id, std.json.encode(all)))
+    }
+    if r.method == "rpc.discover" {
+        return raw_json(rpc_ok(r.id, std.json.encode(Hello { server_id: c.server_id.clone(), access: device.access.clone(), methods: ["providers.list", "accounts.list", "usage.get", "resets.get", "accounts.rename", "accounts.remove"] })))
+    }
+    let out = provide { Logins.Memory } { try run_method(c.vault(), r.method, r.params) }
+    raw_json(match out {
+        .Ok(text) => rpc_ok(r.id, tidy(r.method, text))
+        .Err(f) if r.method == "resets.get" => {
+            let advice = "Banked resets unavailable; check this account on the server."
+            rpc_error(r.id, if f is .Params(_) { .Params(advice) } else { .App(advice) }, r.method)
+        }
+        .Err(f) => rpc_error(r.id, f, r.method)
+    })
+}
+
+/// Answers one request from a device.
+pub fn answer(c: Config, i: Incoming) -> http.Response
+    needs { http.Client, Native, Refresher, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks } {
+    stamped(route(c, i), c.server_id)
+}
+
+priv fn stamped(move r: http.Response, id: str) -> http.Response {
+    r.with_header("Cache-Control", "no-store").with_header("X-Check-Usage-Server-ID", id).with_header("X-Content-Type-Options", "nosniff")
+}
+
+priv fn route(c: Config, i: Incoming) -> http.Response
+    needs { http.Client, Native, Refresher, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks } {
+    if i.path == "/pair" || i.path == "/pair/" {
+        if !(i.method is .Get | .Head) { return http.Response.empty(405) }
+        if !i.query.is_empty() { return denied(400, "pairing codes must be passed in the URL fragment (#code=...)") }
+        return http.Response.text(200, PAIR_PAGE.clone()).with_content_type("text/html; charset=utf-8")
+            .with_header("Content-Security-Policy", HTML_POLICY).with_header("Referrer-Policy", "no-referrer")
+    }
+    if i.origin { return denied(403, "browser-origin requests are not supported") }
+    if !i.query.is_empty() { return denied(400, "query parameters are not supported") }
+    if i.path == "/v1/pair" {
+        if !(i.method is .Post) { return nothing_at(405) }
+        if !i.json { return denied(400, "invalid pairing request") }
+        let p = usage.from_json<PairBody>(std.text.from_utf8_lossy(i.body)) catch { std.json.Bad { .. } => return denied(400, "invalid pairing request") }
+        return match try redeem(c, p.code, now_seconds()) {
+            .Ok(paired) => http.Response.json(200, paired)
+            .Err(e) => denied(401, e.message)
+        }
+    }
+    let .Some(device) = authenticate(c, i.token) else { return unauthorized() }
+    match i.path {
+        "/v1/info" => if i.method is .Get { http.Response.json(200, Info { server_id: c.server_id.clone(), device }) } else { nothing_at(404) }
+        "/v1/quota" => if i.method is .Get { quota(c.vault()) } else { nothing_at(405) }
+        "/v1/rpc" => if !(i.method is .Post) { nothing_at(405) } else if !i.json { denied(400, "invalid JSON-RPC request") } else { rpc(c, device, i.body) }
+        _ => nothing_at(404)
+    }
+}
+
+priv fn elsewhere(c: Config, i: Incoming) -> http.Response needs { std.sys.Fs } {
+    if i.path == "/pair" || i.path == "/pair/" { return http.Response.empty(405) }
+    if i.origin { return denied(403, "browser-origin requests are not supported") }
+    if !i.query.is_empty() { return denied(400, "query parameters are not supported") }
+    if i.path == "/v1/pair" { return nothing_at(405) }
+    if authenticate(c, i.token).is_none() { return unauthorized() }
+    nothing_at(if i.path == "/v1/quota" || i.path == "/v1/rpc" { 405 } else { 404 })
+}
+
+/// The token of a `Bearer` header, exactly as sent.
+priv fn bearer(header: str) -> str { if header.starts_with("Bearer ") { header[7..header.len()].clone() } else { "" } }
+
+priv fn incoming(req: http.Request) -> Incoming {
+    Incoming {
+        method: req.method()
+        path: std.text.from_utf8_lossy(req.path())
+        query: std.text.from_utf8_lossy(req.query())
+        origin: !providers.text_or(req.header("Origin")).is_empty()
+        json: std.text.ascii_lower_str(providers.text_or(req.header("Content-Type"))).starts_with("application/json")
+        token: bearer(providers.text_or(req.header("Authorization")))
+        body: req.body_bytes().to_vec()
+    }
+}
+
+/// Runs requests on worker threads, so a slow provider never holds up another device.
+layer Web.Work(c: Config): http.WorkerHandler needs { http.Client, Native, Refresher, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks } {
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome { .Reply(answer(c, incoming(req))) }
+}
+
+layer Web.Routes(c: Config): http.Exchange needs { std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let n: u32 = 0
+        for path in ["/pair", "/pair/", "/v1/pair", "/v1/info", "/v1/quota", "/v1/rpc"] {
+            for method in [http.Method.Get, http.Method.Head, http.Method.Post, http.Method.Put, http.Method.Delete] { b.add_with_plan(method, path, n, .Worker {})?; n += 1 }
+        }
+    }
+    /// Every other path or method. Only the checks that come before a real route are left to do.
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome { .Reply(stamped(elsewhere(c, incoming(req)), c.server_id)) }
+}
+
+priv fn refresh_all(v: Vault, report: bool) needs { http.Client, Native, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let results = v.usage("", true) catch { usage.Refused { message } => { std.sys.Stdio.eprintln("background refresh: $message"); return } }
+    if !report { return }
+    for r in results { if !r.error.is_empty() { std.sys.Stdio.eprintln("background refresh: ${r.account.name}: ${r.error}") } }
+}
+
+/// Refreshes every account now, every hour, and whenever a request asks. It always finishes a refresh it
+/// started: stopping halfway could lose a login token the provider just replaced.
+priv fn keep_fresh(v: Vault, wanted: std.sync.Shared<std.sync.Atomic<u64>>, done: std.sync.Shared<std.sync.Atomic<u64>>, quit: std.sync.WaitFlag)
+    needs { http.Client, Native, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let due: u64 = 0
+    // Only hourly refreshes report failures. Repeating them for every request would flood the log.
+    while !quit.is_set() {
+        let count = std.sync.Shared.with(done, { d => d.load(.Acquire) })
+        let hourly = std.sys.Clock.now() >= due
+        if !hourly && std.sync.Shared.with(wanted, { w => w.load(.Acquire) }) <= count {
+            let _ = quit.wait_timeout(500_000_000)
+            continue
+        }
+        refresh_all(v, hourly)
+        std.sync.Shared.with(done, { d => d.store(count + 1, .Release) })
+        if hourly { due = std.sys.Clock.now() + 3_600_000_000_000 }
+    }
+}
+
+/// Watches the installed program and stops the server once it is replaced, so systemd starts the new one.
+priv fn watch_upgrade(binary: str, stop: http.ServerHandle, quit: std.sync.WaitFlag) needs { std.sys.Fs, std.sys.Stdio } {
+    let first = file_identity(binary)
+    if first.is_none() { return }
+    while !quit.wait_timeout(30_000_000_000) {
+        let now = file_identity(binary)
+        if now.is_some() && now != first {
+            std.sys.Stdio.write_out("check-usage was upgraded; restarting on the new binary\n") ?? ()
+            stop.shutdown()
+            return
+        }
+    }
+}
+
+/// Which file `path` leads to, or `.None` while it is missing.
+priv fn file_identity(path: str) -> Option<std.sys.FileId> needs { std.sys.Fs } {
+    let real = std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => return .None }
+    let s = std.sys.Fs.stat(real) catch { std.sys.IoError { .. } => return .None }
+    if s.kind is .File { s.file_id() } else { .None }
+}
+
+/// Serves devices until the process is asked to stop.
+pub fn serve(c: Config, upgrade_from: str)
+    needs { http.Client, Native, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks }
+    fails { usage.Refused } {
+    let (host, port) = split_listen(c.listen)?
+    let addr = std.sys.SocketAddr.parse_ip(host, port) catch { std.Malformed { .. } => fail refused("server listen address must include host and port") }
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {}) catch { std.sys.IoError { .. } => fail refused("cannot listen on ${c.listen}; is another server running?") }
+    let signals = std.sys.Signals.open([.Int, .Term]) catch { std.sys.IoError { .. } => { std.sys.Net.close_quiet(move listener); fail refused("cannot watch for stop signals") } }
+    defer signals.close() ?? ()
+    let limits = http.Config { max_head: 16_384, idle_ms: 60_000, read_progress_ms: 15_000, write_ms: 180_000 }
+    let (srv, handle) = http.BoundServer.from_listener(move listener, http.BoundAddr.Tcp { addr: http.LOOPBACK, port }, http.ServerConfig { config: limits })
+    defer handle.release()
+    let pool = http.WorkerPool.new(http.WorkerConfig { workers: WORKERS, offload: http.OffloadOptions { max_in_flight: 256 } }) catch { http.WorkerLimitExceeded { .. } => { srv.close(); fail refused("this machine does not allow enough threads") } }
+    defer pool.release()
+    let wanted = std.sync.Shared.new(std.sync.Atomic.new<u64>(0))
+    defer std.sync.Shared.release(move wanted)
+    let done = std.sync.Shared.new(std.sync.Atomic.new<u64>(0))
+    defer std.sync.Shared.release(move done)
+    let quit = std.sync.WaitFlag.new()
+    defer quit.close()
+    std.sys.Stdio.write_out("Usage server listening on ${c.listen}\n") ?? ()
+    let v = c.vault()
+    let ended = provide { Refresher.Task(wanted.share(), done.share()), http.SseHub.None } {
+        provide { Web.Work(c) } {
+            scope {
+                let refresher = fork { keep_fresh(v, wanted, done, quit) }
+                let watcher = fork { if !upgrade_from.is_empty() { watch_upgrade(upgrade_from, handle, quit) } }
+                let workers = fork { pool.run() }
+                let r = provide { http.WorkerLane.FromPool(pool), Web.Routes(c), http.Ticker.None, http.PipeLane.None } { let end: Option<()> = try srv.run_on_signals(signals); end }
+                pool.close()
+                quit.notify_all()
+                std.tasks.Task.join_ok(move workers)
+                std.tasks.Task.join_ok(move watcher)
+                std.tasks.Task.join_ok(move refresher)
+                r is .Some(())
+            }
+        }
+    }
+    if !ended { fail refused("the server stopped because of a network error") }
+}

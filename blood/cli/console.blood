@@ -1,0 +1,283 @@
+/// Printing, prompts and tables.
+namespace check_usage
+
+pub const RESET: str = "\x1b[0m"
+pub const HEADER: str = "\x1b[1;36m"
+pub const DIM: str = "\x1b[2m"
+priv const SCOPED: str = "\x1b[1;38;2;179;146;240m"
+priv const DARK_RED: str = "\x1b[1;38;2;200;20;20m"
+priv const RED: str = "\x1b[38;2;239;68;68m"
+priv const AMBER: str = "\x1b[38;2;245;158;11m"
+priv const GREEN: str = "\x1b[38;2;34;197;94m"
+priv const LIGHT_GREEN: str = "\x1b[38;2;134;239;172m"
+priv const BLOCKED: str = "\x1b[9;38;2;110;35;35m"
+
+pub fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$text\n") ?? () }
+pub fn warn(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(text) }
+pub fn ask_line(prompt: str) needs { std.sys.Stdio } { std.sys.Stdio.write_err_bytes(prompt) ?? () }
+
+pub fn interactive() -> bool needs { std.sys.Stdio } { std.sys.Stdio.is_tty(0) }
+
+/// One line from standard input. `.None` at its end. Reads a byte at a time, so later prompts lose nothing.
+pub fn read_line() -> Option<str> needs { std.sys.Stdio } {
+    let line = std.bytes.Bytes.new()
+    loop {
+        let one = std.bytes.Bytes.new()
+        let n = std.sys.Stdio.read_in_max(mut one, 1) ?? 0
+        if n == 0 { if line.is_empty() { return .None } else { break } }
+        let b = one.view_of()[0]
+        if b == '\n' { break }
+        if b != '\r' && line.len() < 65_536 { line.push_byte(b) }
+    }
+    .Some(std.text.from_utf8_lossy(line.view_of()).trim())
+}
+
+pub fn read_all_input(max: u64) -> str needs { std.sys.Stdio } fails { Stop } {
+    let b = std.sys.Stdio.read_all_bytes(max) catch { _ => fail .Error("cannot read standard input") }
+    b.to_str() catch { _ => fail .Error("standard input is not text") }
+}
+
+/// Asks for a line. Leaving it empty takes `fallback`.
+pub fn prompt(question: str, fallback: str) -> str needs { std.sys.Stdio } fails { Stop } {
+    ask_line(if fallback.is_empty() { "$question: " } else { "$question [$fallback]: " })
+    let .Some(line) = read_line() else { fail .Error("EOF") }
+    if line.is_empty() { fallback.clone() } else { line }
+}
+
+pub fn yes_no(question: str, yes: bool) -> bool needs { std.sys.Stdio } fails { Stop } {
+    ask_line("$question ${if yes { "[Y/n]" } else { "[y/N]" }}: ")
+    let .Some(line) = read_line() else { fail .Error("EOF") }
+    let a = std.text.ascii_lower_str(line)
+    if a.is_empty() { yes } else { a == "y" || a == "yes" }
+}
+
+/// Asks for a secret without showing it.
+pub fn secret(question: str) -> str needs { std.sys.Stdio, std.sys.Tty } fails { Stop } {
+    if !interactive() { return read_line() ?? "" }
+    let b = std.sys.Tty.prompt_no_echo("$question: ", 8_192) catch { _ => fail .Error("cannot read the key without showing it") }
+    (b.to_str() ?? "").trim()
+}
+
+pub struct Cell { pub text: str, pub shown: str }
+pub fn plain(text: str) -> Cell { Cell { text: text.clone(), shown: text.clone() } }
+pub fn paint(text: str, color: str) -> Cell { if text.is_empty() { plain("") } else { Cell { text: text.clone(), shown: "$color$text$RESET" } } }
+
+/// Lines up columns two spaces apart. Colors do not count toward the width.
+pub fn table(lines: Vec<Vec<Cell>>) -> str {
+    let widths: Vec<u64> = []
+    for line in lines { for i in 0..line.len() {
+        let w = line[i].text.str_width()
+        if i >= widths.len() { widths.push(w) } else if w > widths[i] { widths[i] = w }
+    } }
+    let out = ""
+    for line in lines {
+        let row = ""
+        let last: u64 = 0
+        for i in 0..line.len() { if !line[i].text.is_empty() { last = i } }
+        for i in 0..line.len() {
+            if i > last { break }
+            row.push(line[i].shown)
+            if i < last { row.push(" ".repeat(widths[i] - line[i].text.str_width() + 2)) }
+        }
+        out.push(row)
+        out.push("\n")
+    }
+    out
+}
+
+/// Columns two spaces apart, counted in characters like Go's `tabwriter`, so scripts see the same text.
+pub fn simple_table(head: Vec<str>, rows: Vec<Vec<str>>) -> str {
+    let widths: Vec<u64> = []
+    for h in head { widths.push(h.char_count()) }
+    for r in rows { for i in 0..r.len() { widths[i] = std.num.max(widths[i], r[i].char_count()) } }
+    let out = ""
+    let all: Vec<Vec<str>> = [head.clone()]
+    for r in rows { all.push(r.clone()) }
+    for r in all {
+        for i in 0..r.len() {
+            out.push(r[i])
+            if i + 1 < r.len() { out.push(" ".repeat(widths[i] - r[i].char_count() + 2)) }
+        }
+        out.push("\n")
+    }
+    out
+}
+
+priv fn usage_paint(used: f64) -> str {
+    if used >= 80.0 { DARK_RED } else if used >= 65.0 { RED } else if used >= 50.0 { AMBER } else if used > 5.0 { GREEN } else { LIGHT_GREEN }
+}
+
+/// Local time in a short form, such as `Jan 3 18:54`.
+pub fn local_text(at: i64, form: str) -> str needs { std.sys.Clock } {
+    let t = std.time.local(std.time.Timestamp { ns: at * 1_000_000_000 }) catch { std.sys.IoError { .. } => return "" }
+    std.time.format_civil(t, form).replace("  ", " ")
+}
+
+priv fn usage_cell(row: usage.Row, m: Option<usage.Metric>, grouped: bool) -> Cell {
+    let .Some(x) = m else { return plain("-") }
+    let .Some(raw) = x.used_percent else { return plain(if x.text.is_empty() { "-" } else { x.text }) }
+    let used = usage.percent(raw)
+    let head = "${usage.whole(used)}%"
+    let tail = " used / ${usage.whole(100.0 - used)}% left"
+    let mark = if x.scope.is_empty() || grouped { "" } else { "✦ " }
+    let shown = if usage.is_blocked(row, x) { "$BLOCKED$head$tail$RESET" } else { "${usage_paint(used)}$head$RESET$tail" }
+    Cell { text: "$mark$head$tail", shown: if mark.is_empty() { shown } else { "$SCOPED✦$RESET $shown" } }
+}
+
+priv fn reset_cell(m: Option<usage.Metric>, now: i64, grouped: bool, dates: bool) -> Cell needs { std.sys.Clock } {
+    let .Some(x) = m else { return plain("") }
+    let parts: Vec<str> = []
+    let scoped = !x.scope.is_empty() && !grouped
+    if scoped { parts.push(x.scope.clone()) }
+    if x.reset_at is .Some(at) {
+        parts.push(usage.countdown(at, now))
+        if !scoped && dates { parts.push(local_text(at, "%b %e %H:%M")) }
+    }
+    paint(std.text.join(parts, " · "), DIM)
+}
+
+/// The plain usage table: percentages, with reset times below them.
+pub fn usage_table(rows: Vec<usage.Row>, now: i64, dates: bool) -> str needs { std.sys.Clock } {
+    let lines: Vec<Vec<Cell>> = []
+    let head: Vec<Cell> = [paint("ACCOUNT", HEADER), paint("PROVIDER", HEADER), paint("PLAN", HEADER)]
+    for s in usage.SLOTS { head.push(paint(s.label(), HEADER)) }
+    head.push(paint("RESETS", HEADER))
+    lines.push(head)
+    for row in rows {
+        let grouped = usage.has_groups(row)
+        let parts = usage.metric_rows(row)
+        if grouped { lines.push([plain(row.name), plain(row.provider), plain(row.plan)]) }
+        for i in 0..parts.len() {
+            let main: Vec<Cell> = []
+            if grouped {
+                let scope = parts[i][0].scope.clone()
+                let branch = if i + 1 == parts.len() { "└" } else { "├" }
+                main.push(Cell { text: "$branch ✦ $scope", shown: "$branch $SCOPED✦$RESET $scope" })
+                main.push(plain("")); main.push(plain(""))
+            } else if i > 0 { for _ in 0..3 { main.push(plain("")) } }
+            else { main.push(plain(row.name)); main.push(plain(row.provider)); main.push(plain(row.plan)) }
+            let sub: Vec<Cell> = [plain(""), plain(""), plain("")]
+            for s in usage.SLOTS {
+                let m = usage.metric_for(parts[i], s)
+                main.push(if row.unavailable && s == .Session { paint("unavailable", RED) } else { usage_cell(row, m, grouped) })
+                sub.push(reset_cell(m, now, grouped, dates))
+            }
+            if grouped || !row.supports_resets { main.push(plain("-")) } else if row.resets is .Some(n) {
+                main.push(paint(std.text.show(n), if n > 0 { LIGHT_GREEN } else { RED }))
+                if row.resets_expire_at is .Some(at) { sub.push(paint(if dates { "${usage.countdown(at, now)} · ${local_text(at, "%b %e %H:%M")}" } else { usage.countdown(at, now) }, DIM)) }
+            } else { main.push(if row.unavailable { paint("unavailable", RED) } else { plain("-") }) }
+            lines.push(main)
+            lines.push(sub)
+        }
+    }
+    table(lines)
+}
+
+/// Widest line on screen, leaving out color codes.
+pub fn widest(text: str) -> u64 {
+    let most: u64 = 0
+    for line in text.lines() {
+        let n: u64 = 0
+        let rest = line.clone()
+        loop {
+            let at = rest.find("\x1b[") ?? rest.len()
+            n += rest[0..at].clone().str_width()
+            if at == rest.len() { break }
+            let end = at
+            while end < rest.len() && rest.byte(end) != 'm' { end += 1 }
+            rest = rest[std.num.min(end + 1, rest.len())..rest.len()].clone()
+        }
+        most = std.num.max(most, n)
+    }
+    most
+}
+
+pub fn print_usage(rows: Vec<usage.Row>, now: i64) needs { std.os.Libc, std.sys.Clock, std.sys.Stdio } {
+    if rows.is_empty() { say("No accounts found."); return }
+    let full = usage_table(rows, now, true)
+    let columns: u64 = 0
+    if std.sys.Stdio.is_tty(1) { if (try std.os.term_winsize(1)) is .Ok(w) { columns = w.cols.to_u64() } }
+    std.sys.Stdio.write_out(if columns > 0 && widest(full) > columns { usage_table(rows, now, false) } else { full }) ?? ()
+}
+
+/// The time zone's short names by offset from UTC, such as `CET` and `CEST`. Blood's library does not
+/// offer them, so `date` is asked once per offset in a year.
+pub fn zone_names(now: i64) -> Map<i64, str> needs { std.sys.Clock, std.sys.Process } {
+    let out: Map<i64, str> = Map.new()
+    for month in 0..12i64 {
+        let at = now + month * 2_600_000
+        if out.contains(zone_offset(at)) { continue }
+        let (ok, name) = run("date", if std.os.target() is .MacOs { ["-r", std.text.show(at), "+%Z"] } else { ["-d", "@$at", "+%Z"] }, 5)
+        if ok { let _ = out.insert(zone_offset(at), name) }
+    }
+    out
+}
+
+/// Seconds that local time is ahead of UTC at `at`.
+priv fn zone_offset(at: i64) -> i64 needs { std.sys.Clock } {
+    let t = std.time.local(std.time.Timestamp { ns: at * 1_000_000_000 }) catch { std.sys.IoError { .. } => return 0 }
+    (providers.unix("${std.time.format_civil(t, "%FT%T")}Z") ?? at) - at
+}
+
+pub fn zone_at(zones: Map<i64, str>, at: i64) -> str needs { std.sys.Clock } { zones.lookup(zone_offset(at)) ?? "" }
+
+/// A date such as `January 3, 6:54 PM CET`.
+pub fn long_date(at: i64, zone: str) -> str needs { std.sys.Clock } {
+    let t = std.time.local(std.time.Timestamp { ns: at * 1_000_000_000 }) catch { std.sys.IoError { .. } => return "-" }
+    let hour = t.time.hour.to_u64()
+    let twelve = if hour % 12 == 0 { 12 } else { hour % 12 }
+    "${std.time.format_civil(t, "%B")} ${std.time.format_civil(t, "%e").trim()}, $twelve:${std.time.format_civil(t, "%M")} ${if hour < 12 { "AM" } else { "PM" }} $zone".trim()
+}
+
+/// Time left in hours and minutes, such as `50h 3m`.
+pub fn hours_left(at: i64, now: i64) -> str {
+    let minutes = (at - now + 30) / 60
+    if at <= now || minutes <= 0 { return "now" }
+    let h = minutes / 60
+    let m = minutes % 60
+    if h == 0 { "${m}m" } else if m == 0 { "${h}h" } else { "${h}h ${m}m" }
+}
+
+pub fn print_resets(r: usage.ResetCreditsResult, now: i64) needs { std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let c = if r.credits is .Some(x) { x.clone() } else { usage.ResetCredits {} }
+    say("${HEADER}Account:$RESET ${r.account.name}")
+    say("${HEADER}Email:$RESET ${if r.account.email.is_empty() { "-" } else { r.account.email }}")
+    say("${HEADER}Available banked resets:$RESET ${if c.available_count == 0 { RED } else { LIGHT_GREEN }}${c.available_count}$RESET")
+    if c.total_earned_count is .Some(n) { say("${HEADER}Total earned banked resets:$RESET $n") }
+    let list = c.credits.filter { x => providers.is_available(x) }
+    say("")
+    if list.is_empty() { say("No available banked resets found."); return }
+    list.sort_by { a, b =>
+        let x = providers.unix(a.expires_at)
+        let y = providers.unix(b.expires_at)
+        if x.is_none() && y.is_none() { a.expires_at.cmp(b.expires_at) } else { (x ?? std.i64.MAX).cmp(y ?? std.i64.MAX) }
+    }
+    let zones = zone_names(now)
+    let rows: Vec<Vec<str>> = []
+    let n: u64 = 0
+    for x in list {
+        n += 1
+        let end = providers.unix(x.expires_at)
+        let start = providers.unix(x.granted_at)
+        rows.push([
+            std.text.show(n), "available", if x.title.trim().is_empty() { "-" } else { x.title.clone() },
+            if start is .Some(at) { long_date(at, zone_at(zones, at)) } else { "-" }, if end is .Some(at) { long_date(at, zone_at(zones, at)) } else { "-" }, if end is .Some(at) { hours_left(at, now) } else { "-" },
+        ])
+    }
+    let text = simple_table(["#", "STATUS", "TITLE", "GAINED", "EXPIRES", "REMAINING"], rows)
+    let first = true
+    for line in text.lines() {
+        if first { say("$HEADER$line$RESET"); first = false; continue }
+        let at = line.find("available") ?? 0
+        say("${line[0..at]}${LIGHT_GREEN}available$RESET${line[at + 9..line.len()]}")
+    }
+}
+
+pub fn print_accounts(list: Vec<usage.Account>) needs { std.sys.Stdio } {
+    if list.is_empty() { say("No accounts found."); return }
+    let rows: Vec<Vec<str>> = []
+    for a in list {
+        rows.push([a.id.clone(), a.name.clone(), a.provider.clone(), if a.email.is_empty() { "-" } else { a.email.clone() }, if a.plan_type.is_empty() { "-" } else { a.plan_type.clone() }, a.auth_type.clone()])
+    }
+    std.sys.Stdio.write_out(simple_table(["ID", "NAME", "PROVIDER", "EMAIL", "PLAN", "AUTH TYPE"], rows)) ?? ()
+}

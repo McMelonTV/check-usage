@@ -1,0 +1,379 @@
+/// `server accounts`: managing accounts on the server itself.
+namespace check_usage
+
+priv const PROVIDERS: str = "codex, claude, opencode-go, deepseek, fireworks, vercel, cursor, antigravity"
+priv const ACCOUNTS_USAGE: str = "Usage:
+  check-usage server accounts native --driver agy|codex|json [--provider id] [--name name] [--account id] [--source-file path] [--fallback]
+  check-usage server accounts list [--accounts-file path]
+  check-usage server accounts add [--accounts-file path] --provider opencode-go|deepseek|fireworks|vercel|cursor (--api-key key|--api-key-env name) [--name name]
+  check-usage server accounts login [--accounts-file path] --provider codex|claude|cursor [--name name] [--timeout seconds] [--no-browser] [--auth-flow device|browser]
+  check-usage server accounts reauth [--accounts-file path] [--api-key key|--api-key-env name] [--timeout seconds] [--no-browser] [--auth-flow device|browser] <id-or-name>
+  check-usage server accounts remove [--accounts-file path] <id-or-name>
+  check-usage server accounts rename [--accounts-file path] <id-or-name> <new-name>"
+
+priv fn env_name(provider: str) -> str {
+    match provider {
+        "opencode-go" => "OPENCODE_API_KEY"
+        "deepseek" => "DEEPSEEK_API_KEY"
+        "fireworks" => "FIREWORKS_NEXUS_API_KEY"
+        "vercel" => "AI_GATEWAY_API_KEY"
+        "cursor" => "CURSOR_API_KEY"
+        _ => ""
+    }
+}
+
+/// The provider's id, with `vercel-token-pass` read as `vercel`.
+priv fn chosen(a: Args) -> str fails { Stop } {
+    let id = a.get("provider")
+    if id.trim().is_empty() { fail .Bad("--provider is required; choose: $PROVIDERS") }
+    if !usage.is_provider(id) { fail .Bad("unsupported provider ${usage.quoted(id)}") }
+    if id == "vercel-token-pass" { "vercel" } else { id }
+}
+
+priv fn given_key(a: Args) -> str needs { std.sys.Env } fails { Stop } {
+    let key = a.get("api-key").trim()
+    let name = a.get("api-key-env").trim()
+    if !key.is_empty() && !name.is_empty() { fail .Bad("use only one of --api-key or --api-key-env") }
+    if name.is_empty() { return key }
+    let value = (std.sys.Env.var(name) ?? "").trim()
+    if value.is_empty() { fail .Bad("environment variable $name is empty or unset") }
+    value
+}
+
+priv fn env_key(provider: str, question: str) -> str needs { std.sys.Env, std.sys.Stdio } fails { Stop } {
+    let name = env_name(provider)
+    let value = if name.is_empty() { "" } else { (std.sys.Env.var(name) ?? "").trim() }
+    if !value.is_empty() && yes_no(question.replace("NAME", name), true)? { value } else { "" }
+}
+
+/// Holds the accounts file, so a running server does not write it at the same time.
+priv fn held(v: server.Vault) -> std.os.Fd needs { std.sys.Fs } fails { Stop } { server.hold(v.accounts_file) catch { usage.Refused { message } => fail .Error(message) } }
+
+/// Finds an account by ID or name only, so a change on the server never picks one by its email address.
+priv fn exact(accounts: Vec<server.Saved>, target: str) -> u64 fails { Stop } {
+    let found: Vec<u64> = []
+    for i in 0..accounts.len() {
+        if accounts[i].id == target { return i }
+        if std.text.ascii_lower_str(accounts[i].name) == std.text.ascii_lower_str(target) { found.push(i) }
+    }
+    if found.is_empty() { fail .Error("account not found: $target") }
+    if found.len() > 1 { fail .Error("multiple accounts match name ${usage.quoted(target)}; remove by ID instead") }
+    found[0]
+}
+
+priv fn name_taken(accounts: Vec<server.Saved>, name: str) fails { Stop } {
+    if accounts.any({ a => server.same(a.name, name) }) { fail .Error("account name ${usage.quoted(name)} already exists") }
+}
+
+/// Adds an API-key account. Unlike the API, it refuses a name that is taken.
+priv fn save_key(v: server.Vault, provider: str, key: str, name: str) needs { std.sys.Fs, std.sys.Random } fails { Stop } {
+    let id = or_stop(try server.random_hex(12))?
+    let guard = held(v)?
+    defer server.release(move guard)
+    let all = or_stop(try v.load())?
+    name_taken(all, name)?
+    all.push(server.Saved { id, name: name.clone(), provider: provider.clone(), plan_type: if provider == "opencode-go" { "Go" } else { "" }, auth_data: server.Auth { kind: "api_key", api_key: key.clone() } })
+    or_stop(try v.save(all))?
+}
+
+/// Registers a tool that is already signed in on this machine.
+pub fn add_native(v: server.Vault, provider: str, driver: str, fallback: str) needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { Stop } {
+    let name = prompt("  Display name", fallback)?
+    let m = or_stop(try v.save_native("", provider, name, server.NativeConfig { driver: driver.clone() }))?
+    say("  Registered ${m.account.name} ($provider via native $driver CLI).")
+}
+
+priv fn add_key(v: server.Vault, provider: str) needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Tty } fails { Stop } {
+    // The menus call the plain OpenCode provider by its product name.
+    let title = if provider == "opencode-go" { "OpenCode Go" } else { usage.provider_name(provider) }
+    let name = prompt("  Display name", title)?
+    let key = env_key(provider, "  Use existing NAME from environment?")?
+    if key.is_empty() { key = secret("  API key (input hidden)")? }
+    if key.is_empty() { fail .Error("API key cannot be empty") }
+    save_key(v, provider, key, name)?
+    say("  Added $title account ${usage.quoted(name)}.")
+}
+
+priv fn menu_login(v: server.Vault, provider: str, indent: str)
+    needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { Stop } {
+    let name = prompt("${indent}Display name (optional)", "")?
+    let args: Vec<str> = ["--accounts-file", v.accounts_file.clone(), "--provider", provider.clone()]
+    if !name.is_empty() { args.push("--name"); args.push(name) }
+    login_command(v, args)?
+}
+
+/// Ends a menu step the way a command would, without ending the menu.
+priv fn report(r: Result<(), Stop>, indent: str) -> u8 needs { std.sys.Stdio } {
+    match r {
+        .Ok(_) => 0
+        .Err(.Status(code)) => code
+        .Err(.Error(m)) => { warn("${indent}error: $m"); 1 }
+        .Err(.Bad(m)) => { warn("${indent}error: $m"); 2 }
+        .Err(.Usage(m)) => { warn(m); 2 }
+    }
+}
+
+/// One round of the setup's account menu. Returns false when nothing was chosen.
+pub fn setup_menu(v: server.Vault) -> bool
+    needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Tty } fails { Stop } {
+    say("Add a provider account? (Enter to continue)\n  1) Claude         (browser code)\n  2) Cursor         (browser login)\n  3) OpenCode Go    (API key)\n  4) DeepSeek       (API key)\n  5) Codex          (native CLI or OAuth)\n  6) Antigravity    (native agy CLI)\n  7) Fireworks Nexus (API key)\n  8) Vercel Token Pass (API key)\n  0) Done")
+    let choice = std.text.ascii_lower_str(prompt("Choose", "0")?)
+    let login = match choice { "1" | "claude" => "claude", "2" | "cursor" => "cursor", "5" | "codex" => "codex", _ => "" }
+    if login == "codex" && yes_no("  Use local native codex CLI? (No = OAuth login)", true)? {
+        let _ = report(try add_native(v, "codex", "codex", "OpenAI"), "  ")
+    } else if !login.is_empty() { let _ = report(try menu_login(v, login, "  "), "") } else {
+        let r: Result<(), Stop> = match choice {
+            "0" | "done" | "n" | "no" => return false
+            "3" | "opencode-go" | "opencode" => try add_key(v, "opencode-go")
+            "4" | "deepseek" => try add_key(v, "deepseek")
+            "6" | "antigravity" | "agy" => try add_native(v, "antigravity", "agy", "Google")
+            "7" | "fireworks" => try add_key(v, "fireworks")
+            "8" | "vercel" | "vercel-token-pass" => try add_key(v, "vercel")
+            _ => { say("  Unknown choice; enter 1-8 or 0 to continue."); .Ok(()) }
+        }
+        let _ = report(r, "  ")
+    }
+    say("")
+    true
+}
+
+/// `server accounts add` without flags, on a terminal.
+priv fn add_menu(v: server.Vault)
+    needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Tty } fails { Stop } {
+    say("Choose a provider to add:\n  1) Antigravity (native agy CLI)\n  2) Codex       (native codex CLI or OAuth)\n  3) Claude      (browser code)\n  4) Cursor      (browser login or API key)\n  5) OpenCode Go (API key)\n  6) DeepSeek    (API key)\n  7) Fireworks Nexus (API key)\n  8) Vercel Token Pass (API key)")
+    match std.text.ascii_lower_str(prompt("Choose [1-8]", "") ?? "") {
+        "" => {}
+        "1" | "antigravity" | "agy" => add_native(v, "antigravity", "agy", "Google")?
+        "2" | "codex" => if yes_no("Use local native codex CLI? (No = OAuth login)", true)? { add_native(v, "codex", "codex", "OpenAI")? } else { menu_login(v, "codex", "")? }
+        "3" | "claude" => menu_login(v, "claude", "")?
+        "4" | "cursor" => if yes_no("Sign in with Cursor browser login? (No = API key)", true)? { menu_login(v, "cursor", "")? } else { add_key(v, "cursor")? }
+        "5" | "opencode-go" | "opencode" => add_key(v, "opencode-go")?
+        "6" | "deepseek" => add_key(v, "deepseek")?
+        "7" | "fireworks" => add_key(v, "fireworks")?
+        "8" | "vercel" | "vercel-token-pass" => add_key(v, "vercel")?
+        _ => fail .Bad("unknown provider choice")
+    }
+}
+
+priv fn file_flag(v: server.Vault) -> Flag { text_flag("accounts-file", v.accounts_file, "path to accounts.json") }
+priv fn provider_flag() -> Flag { text_flag("provider", "", "provider: codex, claude, opencode-go, deepseek, fireworks, vercel (alias vercel-token-pass), cursor, or antigravity") }
+priv fn at(v: server.Vault, a: Args) -> server.Vault { server.Vault { accounts_file: a.get("accounts-file"), ..v.clone() } }
+
+/// Whether the plan of a saved account is really different from the one that just signed in.
+/// Reading it renews tokens when needed, so both accounts come back as they are now.
+priv fn plan_now(mut a: server.Saved) -> str needs { http.Client, std.sys.Clock } {
+    let t = providers.CodexTokens { access: a.auth_data.access_token.clone(), refresh: a.auth_data.refresh_token.clone(), id: a.auth_data.id_token.clone() }
+    match try providers.codex_refresh(t, server.now_seconds()) {
+        .Err(_) => return ""
+        .Ok(.None) => {}
+        .Ok(.Some(new)) => {
+            t = new
+            a.auth_data.access_token = t.access.clone()
+            a.auth_data.refresh_token = t.refresh.clone()
+            a.auth_data.id_token = t.id.clone()
+        }
+    }
+    let plan = providers.codex_plan(t.access, a.auth_data.account_id, CLI_AGENT) ?? ""
+    if !plan.is_empty() { a.plan_type = plan.clone() }
+    std.text.ascii_lower_str(plan)
+}
+
+/// The saved account of the same person at the same provider.
+priv fn same_person(all: Vec<server.Saved>, c: server.Saved) -> Option<u64> {
+    if c.provider == "cursor" && !c.auth_data.account_id.is_empty() {
+        for i in 0..all.len() { if all[i].provider == "cursor" && all[i].auth_data.account_id == c.auth_data.account_id { return .Some(i) } }
+    }
+    if c.email.trim().is_empty() { return .None }
+    for i in 0..all.len() { if all[i].provider == c.provider && server.same(all[i].email, c.email) { return .Some(i) } }
+    .None
+}
+
+priv fn login_command(v0: server.Vault, args: Vec<str>)
+    needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { Stop } {
+    let a = Command { name: "accounts login", flags: [
+        file_flag(v0), provider_flag(), text_flag("name", "", "display name for the account"), whole_flag("timeout", 30, "HTTP timeout in seconds"),
+        switch("no-browser", "do not open browser automatically"), text_flag("auth-flow", "device", "authentication flow: device or browser"),
+    ] }.parse(args)?
+    if !a.rest.is_empty() { fail .Usage("accounts login does not take positional arguments") }
+    let wanted = a.get("name").trim()
+    let id = chosen(a)?
+    if id == "antigravity" { fail .Bad("configure Antigravity with server accounts native --driver agy") }
+    if id != "cursor" && server.takes_api_key(id) { fail .Bad("${usage.provider_name(id)} uses an API key; run accounts add --provider $id --api-key key") }
+    let made = provide { providers.Timed(a.whole("timeout")) } { run_sign_in(id, a, wanted)? }
+    let v = at(v0, a)
+    let guard = held(v)?
+    defer server.release(move guard)
+    let all = or_stop(try v.load())?
+    let updated = false
+    if same_person(all, made) is .Some(i) {
+        let other_name = !wanted.is_empty() && !server.same(all[i].name, wanted)
+        let reason = if other_name { "a different --name was provided" } else { "" }
+        if !other_name && id == "codex" && !all[i].plan_type.trim().is_empty() && !made.plan_type.trim().is_empty() && !server.same(all[i].plan_type, made.plan_type) {
+            let old = all[i].clone()
+            let before = plan_now(mut old)
+            let after = plan_now(mut made)
+            all[i] = old
+            if !before.is_empty() && !after.is_empty() && before != after { reason = "a different plan was detected after re-check" }
+        }
+        if reason.is_empty() {
+            made.id = all[i].id.clone()
+            if wanted.is_empty() && !all[i].name.trim().is_empty() { made.name = all[i].name.clone() }
+            all[i] = made.clone()
+            updated = true
+        } else if id != "cursor" { say("Found account with same email but $reason; adding as separate account.") }
+    }
+    if !updated { all.push(made.clone()) }
+    or_stop(try v.save(all))?
+    if updated && id == "cursor" { or_stop(try v.forget(made.id))? }
+    say("${if updated { "Updated" } else { "Added" }} account ${usage.quoted(made.name)} (${made.id}).")
+}
+
+priv fn add_command(v0: server.Vault, args: Vec<str>)
+    needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Tty } fails { Stop } {
+    if args.is_empty() && interactive() { add_menu(v0)?; return }
+    let a = Command { name: "accounts add", flags: [
+        file_flag(v0), provider_flag(), text_flag("name", "", "display name for the account"),
+        text_flag("api-key", "", "API key for the selected provider"), text_flag("api-key-env", "", "environment variable containing the API key"),
+    ] }.parse(args)?
+    if !a.rest.is_empty() { fail .Usage("accounts add does not take positional arguments") }
+    let id = chosen(a)?
+    let title = usage.provider_name(id)
+    if id == "antigravity" { fail .Bad("configure Antigravity with server accounts native --driver agy") }
+    if !server.takes_api_key(id) { fail .Bad("$title uses browser login; run accounts login --provider $id") }
+    let key = given_key(a)?
+    if key.is_empty() && !a.has_any(["api-key", "api-key-env"]) && interactive() {
+        key = env_key(id, "Use NAME from environment?") ?? ""
+        if key.is_empty() { key = secret("$title API key (input hidden)")? }
+    }
+    if key.is_empty() { fail .Bad("--api-key cannot be empty") }
+    let name = if a.get("name").trim().is_empty() { title.clone() } else { a.get("name").trim() }
+    save_key(at(v0, a), id, key, name)?
+    say("Added $title account ${usage.quoted(name)}.")
+}
+
+priv fn reauth_command(v0: server.Vault, args: Vec<str>)
+    needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Tty } fails { Stop } {
+    let a = Command { name: "accounts reauth", flags: [
+        file_flag(v0), text_flag("api-key", "", "new API key for API-key providers"), text_flag("api-key-env", "", "environment variable containing the new API key"),
+        whole_flag("timeout", 30, "HTTP timeout in seconds"), switch("no-browser", "do not open browser automatically"), text_flag("auth-flow", "device", "authentication flow: device or browser"),
+    ] }.parse(args)?
+    if a.rest.len() != 1 { fail .Usage("usage: accounts reauth [--accounts-file path] [--api-key key|--api-key-env name] [--timeout seconds] [--no-browser] [--auth-flow device|browser] <id-or-name>") }
+    let v = at(v0, a)
+    let all = or_stop(try v.load())?
+    let old = all[exact(all, a.at(0).trim())?].clone()
+    if old.provider == "antigravity" { fail .Bad("use server accounts native --driver agy --account ${old.id}") }
+    if !usage.is_provider(old.provider) { fail .Error("unsupported provider ${usage.quoted(old.provider)}") }
+    let title = usage.provider_name(old.provider)
+    let by_key = a.has_any(["api-key", "api-key-env"])
+    let new = old.clone()
+    let uses_key = server.takes_api_key(old.provider) && (old.provider != "cursor" || by_key)
+    if uses_key {
+        if a.has_any(["timeout", "no-browser", "auth-flow"]) { fail .Bad("browser authentication flags do not apply to $title") }
+        let key = given_key(a)?
+        if key.is_empty() && !by_key && interactive() { key = secret("New $title API key (input hidden)")? }
+        if key.is_empty() { fail .Bad("$title requires --api-key") }
+        new.auth_data = server.Auth { kind: "api_key", api_key: key }
+    } else {
+        if by_key { fail .Bad("API-key flags do not apply to $title") }
+        new = provide { providers.Timed(a.whole("timeout")) } { run_sign_in(old.provider, a, old.name)? }
+        if !old.email.is_empty() && !new.email.is_empty() && !server.same(old.email, new.email) { fail .Error("signed-in email does not match the selected account") }
+        if !old.email.is_empty() && new.email.is_empty() { fail .Error("signed-in account did not provide the expected email") }
+        if !old.auth_data.account_id.is_empty() && old.auth_data.account_id.trim() != new.auth_data.account_id.trim() { fail .Error("signed-in account does not match the selected account ID") }
+        new.id = old.id.clone()
+        new.provider = old.provider.clone()
+    }
+    let guard = held(v)?
+    defer server.release(move guard)
+    let latest = or_stop(try v.load())?
+    let i = exact(latest, old.id)?
+    new.name = latest[i].name.clone()
+    if uses_key { latest[i].auth_data = new.auth_data.clone() } else { latest[i] = new.clone() }
+    or_stop(try v.save(latest))?
+    or_stop(try v.forget(old.id))?
+    say(if uses_key { "Updated API key for ${usage.quoted(old.name)} (${old.id})." } else { "Reauthenticated account ${usage.quoted(new.name)} (${new.id})." })
+}
+
+priv fn rename_command(v0: server.Vault, args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { Stop } {
+    let a = Command { name: "accounts rename", flags: [file_flag(v0)] }.parse(args)?
+    if a.rest.len() != 2 { fail .Usage("usage: accounts rename [--accounts-file path] <id-or-name> <new-name>") }
+    let name = a.at(1).trim()
+    if name.is_empty() { fail .Bad("new account name cannot be empty") }
+    let v = at(v0, a)
+    let guard = held(v)?
+    defer server.release(move guard)
+    let all = or_stop(try v.load())?
+    if all.is_empty() { or_stop(try v.save(all))?; say("No accounts to rename."); return }
+    let i = exact(all, a.at(0).trim())?
+    name_taken(all.filter { x => x.id != all[i].id }, name)?
+    let old = all[i].name.clone()
+    all[i].name = name.clone()
+    or_stop(try v.save(all))?
+    say("Renamed account ${usage.quoted(old)} (${all[i].id}) to ${usage.quoted(name)}.")
+}
+
+priv fn remove_command(v0: server.Vault, args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { Stop } {
+    let a = Command { name: "accounts remove", flags: [file_flag(v0)] }.parse(args)?
+    if a.rest.len() != 1 { fail .Usage("usage: accounts remove [--accounts-file path] <id-or-name>") }
+    let v = at(v0, a)
+    let guard = held(v)?
+    defer server.release(move guard)
+    let all = or_stop(try v.load())?
+    if all.is_empty() { or_stop(try v.save(all))?; say("No accounts to remove."); return }
+    let gone = all[exact(all, a.at(0).trim())?].clone()
+    or_stop(try v.save(all.filter { x => x.id != gone.id }))?
+    or_stop(try v.forget(gone.id))?
+    say("Removed account ${usage.quoted(gone.name)} (${gone.id}).")
+}
+
+pub fn server_accounts_command(c: server.Config, args: Vec<str>)
+    needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Tty } fails { Stop } {
+    if args.is_empty() { say(ACCOUNTS_USAGE); fail .Status(2) }
+    let kind = args[0].clone()
+    let rest = args.slice(1, args.len())
+    let v = c.vault()
+    match kind {
+        "list" => {
+            let a = Command { name: "accounts list", flags: [file_flag(v)] }.parse(rest)?
+            if !a.rest.is_empty() { fail .Usage("accounts list does not take positional arguments") }
+            let all: Vec<usage.Account> = []
+            for x in or_stop(try at(v, a).load())? { all.push(x.public()) }
+            print_accounts(all)
+        }
+        "add" => add_command(v, rest)?
+        "login" => login_command(v, rest)?
+        "reauth" => reauth_command(v, rest)?
+        "rename" => rename_command(v, rest)?
+        "remove" => remove_command(v, rest)?
+        "native" => native_command(v, rest)?
+        "help" | "-h" | "--help" => say(ACCOUNTS_USAGE)
+        _ => { warn("unknown accounts command: $kind"); say(ACCOUNTS_USAGE); fail .Status(1) }
+    }
+}
+
+priv fn native_command(v: server.Vault, args: Vec<str>) needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { Stop } {
+    let a = Command { name: "server accounts native", flags: [
+        text_flag("provider", "", "provider ID"), text_flag("name", "", "account display name"), text_flag("account", "", "attach to an existing server account"), text_flag("driver", "", "native driver: agy, codex, or json"),
+        text_flag("executable", "", "native executable or adapter path"), text_flag("source-file", "", "native adapter configuration JSON file"),
+        text_flag("config-dir", "", "Codex configuration directory for this profile"), switch("fallback", "allow the existing account's API credentials as fallback"), switch("json", "output result as JSON"),
+    ] }.parse(args)?
+    if !a.rest.is_empty() { fail .Status(2) }
+    let config = server.NativeConfig { driver: a.get("driver"), executable: a.get("executable"), fallback: a.on("fallback") }
+    if !a.get("source-file").is_empty() {
+        let bad = "cannot read native adapter configuration"
+        let text = std.sys.Fs.read_text(a.get("source-file")) catch { _ => fail .Error(bad) }
+        if text.len() > 1_048_576 { fail .Error(bad) }
+        let given = usage.from_json<server.NativeConfig>(text) catch { std.json.Bad { .. } => fail .Error(bad) }
+        if given.driver.is_empty() { given.driver = config.driver.clone() }
+        if given.executable.is_empty() { given.executable = config.executable.clone() }
+        if config.fallback && !text.contains("\"fallback\"") { given.fallback = true }
+        config = given
+    } else if !a.get("config-dir").is_empty() {
+        if config.driver != "codex" { fail .Bad("--config-dir applies to Codex; other adapters use --source-file") }
+        let dir = a.get("config-dir")
+        config.env.insert("CODEX_HOME", std.path.normalize(if dir.starts_with("/") { dir } else { std.path.join(std.sys.Fs.resolve(".") catch { std.sys.IoError { .. } => fail .Status(2) }, dir) }))
+    }
+    if config.fallback && a.get("account").trim().is_empty() { fail .Bad("--fallback requires an existing --account") }
+    let provider = if !a.get("provider").is_empty() { a.get("provider") } else if config.driver == "agy" { "antigravity" } else { config.driver.clone() }
+    let m = or_stop(try v.save_native(a.get("account"), provider, a.get("name"), config))?
+    say(if a.on("json") || !std.sys.Stdio.is_tty(1) { std.json.encode(m) } else { "Saved native ${m.account.provider} account ${usage.quoted(m.account.name)} (${m.account.id})." })
+}

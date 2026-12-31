@@ -1,0 +1,246 @@
+/// `check-usage update`: installs a release after checking its published SHA-256.
+namespace check_usage
+
+priv const REPO: str = "McMelonTV/check-usage"
+priv const API: str = "https://api.github.com"
+priv const SUMS: str = "check-usage-SHA256SUMS.txt"
+priv const MAX_DOWNLOAD: u64 = 104_857_600
+
+@derive(std.Json, Eq, Show) pub struct Asset { pub name: str = "", pub browser_download_url: str = "", pub digest: Option<str> = .None }
+@derive(std.Json, Eq, Show) pub struct Release { pub tag_name: str = "", pub html_url: str = "", pub assets: Vec<Asset> = [] }
+
+pub fn asset_name() -> str fails { Stop } {
+    let arch = if std.os.host_cpu() is .Aarch64 { "arm64" } else { "amd64" }
+    match std.os.target() {
+        .Linux => "check-usage-linux-$arch.tar.gz"
+        .MacOs => "check-usage-macos-$arch.tar.gz"
+        _ => fail .Error("this platform cannot update itself; download the new version from https://github.com/$REPO/releases")
+    }
+}
+
+/// GETs over HTTPS, following only HTTPS redirects. The token goes to GitHub's API and nowhere else.
+priv fn download(url: str, token: str, max: u64, seconds: i64) -> http.ClientResponse needs { http.Client, std.sys.Clock } fails { Stop } {
+    if !url.starts_with("https://") { fail .Error("refusing non-HTTPS download URL: $url") }
+    let headers: Vec<(str, str)> = [("User-Agent", "check-usage/$VERSION")]
+    if url.starts_with("$API/") { headers.push(("Accept", "application/vnd.github+json")) }
+    if !token.is_empty() { headers.push(("Authorization", "Bearer $token")) }
+    let req = providers.with_headers(http.ClientRequest.get(url), headers) catch { f => fail .Error(f.message()) }
+    let ms: u64 = if seconds > 0 && seconds < 86_400 { seconds.to_u64() * 1_000 } else { 86_400_000 }
+    let ready = req.with_max_response_bytes(max).with_timeout(http.ClientTimeout { connect_ms: std.num.min(ms, 30_000), headers_ms: ms, total_ms: ms, idle_ms: ms })
+    http.execute_with_redirects(ready, http.RedirectConfig {}) catch { e => fail .Error(e.describe()) }
+}
+
+priv fn http_problem(r: http.ClientResponse) -> str {
+    let host = (try std.url.parse(r.url)).ok()
+    let body = (r.text() ?? "").trim()
+    "HTTP ${r.status} from ${if host is .Some(u) { u.host } else { "the server" }}${if body.is_empty() { "" } else { ": ${body[0..body.floor_char_boundary(512)]}" }}"
+}
+
+/// The tag that the website's own redirect names.
+priv fn tag_from_web(seconds: i64) -> str needs { http.Client } fails { Stop } {
+    let ms: u64 = if seconds > 0 && seconds < 86_400 { seconds.to_u64() * 1_000 } else { 86_400_000 }
+    let req = providers.with_headers(http.ClientRequest.get("https://github.com/$REPO/releases/latest"), [("User-Agent", "check-usage/$VERSION"), ("Accept", "text/html")]) catch { f => fail .Error(f.message()) }
+    let page = http.Client.execute(req.with_timeout(http.ClientTimeout { connect_ms: std.num.min(ms, 30_000), headers_ms: ms, total_ms: ms, idle_ms: ms })) catch { e => fail .Error(e.describe()) }
+    if page.status < 300 || page.status >= 400 { fail .Error(http_problem(page)) }
+    let to = providers.text_or(page.header("Location")).trim()
+    if to.is_empty() { fail .Error("HTTP ${page.status} from github.com did not redirect to a release") }
+    if !to.contains("/releases/tag/") { fail .Error("release redirect did not point to a tag: $to") }
+    let tag = tag_from_redirect(to)
+    if tag.is_empty() { fail .Error("release redirect contained an invalid tag: $to") }
+    tag
+}
+
+/// The newest release or `tag`. When GitHub's API is limiting requests, its website is asked instead;
+/// the checksums still come from the release itself.
+priv fn find_release(tag: str, token: str, seconds: i64) -> Release needs { http.Client, std.sys.Clock } fails { Stop } {
+    let part = "latest"
+    if !tag.is_empty() { part = "tags/"; std.url.encode_component(mut part, tag) }
+    let r = download("$API/repos/$REPO/releases/$part", token, 4_194_304, seconds) catch { Stop.Error(m) => fail .Error("fetch release metadata: $m"), _ => ? }
+    if r.status == 200 { return usage.from_json<Release>(r.text() ?? "") catch { std.json.Bad { .. } => fail .Error("decode release metadata: GitHub returned data this version does not understand") } }
+    let problem = http_problem(r)
+    if !(r.status == 403 || r.status == 429 || r.status >= 500) { fail .Error("fetch release metadata: $problem") }
+    let name = tag.clone()
+    if name.is_empty() { name = tag_from_web(seconds) catch { Stop.Error(m) => fail .Error("fetch release metadata: $problem (web fallback failed: $m)"), _ => ? } }
+    let base = "https://github.com/$REPO/releases/download/"
+    let page = "https://github.com/$REPO/releases/tag/"
+    std.url.encode_component(mut base, name)
+    std.url.encode_component(mut page, name)
+    let file = asset_name()?
+    Release { tag_name: name, html_url: page, assets: [Asset { name: file.clone(), browser_download_url: "$base/$file" }, Asset { name: SUMS, browser_download_url: "$base/$SUMS" }] }
+}
+
+/// The tag in `.../releases/tag/v1.2`. Anything that is not a plain tag is refused.
+pub fn tag_from_redirect(location: str) -> str {
+    let mark = "/releases/tag/"
+    let at = location.find(mark) ?? return ""
+    let tag = location[at + mark.len()..location.len()].clone()
+    for i in 0..tag.len() {
+        let b = tag.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '.' || b == '-' || b == '_') { return "" }
+    }
+    tag
+}
+
+/// The checksum of `name` in a `sha256sum` listing.
+pub fn listed_sum(text: str, name: str) -> str {
+    for line in text.lines() {
+        let words = line.split(" ").filter { w => !w.is_empty() }
+        if words.len() < 2 { continue }
+        let file = words[1].clone()
+        if file.starts_with("*") { file = file[1..file.len()].clone() }
+        if file.starts_with("./") { file = file[2..file.len()].clone() }
+        let sum = std.text.ascii_lower_str(words[0])
+        if file == name && sum.len() == 64 && (try std.enc.hex_decode_vec(sum)).is_ok() { return sum }
+    }
+    ""
+}
+
+/// The published checksum. Two sources that disagree stop the update, and so does having none.
+priv fn expected_sum(r: Release, a: Asset, seconds: i64) -> str needs { http.Client, std.sys.Clock } fails { Stop } {
+    let api = std.text.ascii_lower_str(providers.text_or(a.digest))
+    api = if api.starts_with("sha256:") && api.len() == 71 { api[7..71].clone() } else { "" }
+    let file = ""
+    if r.assets.find({ x => x.name == SUMS }) is .Some(s) {
+        let got = download(s.browser_download_url, "", 4_194_304, seconds) catch { Stop.Error(m) => fail .Error("download $SUMS: $m"), _ => ? }
+        if got.status != 200 { fail .Error("download $SUMS: ${http_problem(got)}") }
+        file = listed_sum(got.text() ?? "", a.name)
+        if file.is_empty() { fail .Error("$SUMS in release ${r.tag_name} does not list ${a.name}") }
+    }
+    if !file.is_empty() && !api.is_empty() && file != api { fail .Error("conflicting SHA-256 checksums for ${a.name} between $SUMS and GitHub release metadata") }
+    let sum = if file.is_empty() { api } else { file }
+    if sum.is_empty() { fail .Error("release ${r.tag_name} does not provide a verifiable SHA-256 checksum ($SUMS) for ${a.name}") }
+    sum
+}
+
+/// Whether an archive entry is the program. A path that leaves the archive never counts.
+priv fn is_program(path: str) -> bool {
+    let parts = path.replace("\\", "/").split("/")
+    !path.starts_with("/") && !parts.contains("..") && parts[parts.len() - 1] == "check-usage"
+}
+
+/// Takes the program out of a release archive.
+pub fn unpack(archive: [u8]) -> Vec<u8> fails { Stop } {
+    let bad = "the release archive is damaged"
+    let raw = std.compress.gzip.decompress(archive, 4 * MAX_DOWNLOAD) catch { _ => fail .Error(bad) }
+    let r = tar.Reader.new()
+    r.push(raw)
+    r.finish()
+    let out: Vec<u8> = []
+    let wanted = false
+    loop {
+        match r.next() catch { _ => fail .Error(bad) } {
+            .Entry(h) => {
+                if wanted { break }
+                wanted = h.kind is .Regular && is_program(h.path)
+            }
+            .Data { at, len } => if wanted { out.push_bytes(r.buffer()[at..at + len]) }
+            .EntryEnd => {}
+            .NeedMore => fail .Error(bad)
+            .End => break
+        }
+    }
+    if out.is_empty() { fail .Error("check-usage not found in archive") }
+    out
+}
+
+priv fn same_version(a: str, b: str) -> bool {
+    let x = if a.starts_with("v") { a[1..a.len()].clone() } else { a.clone() }
+    let y = if b.starts_with("v") { b[1..b.len()].clone() } else { b.clone() }
+    x != "dev" && !x.is_empty() && server.same(x, y)
+}
+
+priv fn mise_tool(m: Mise) -> str needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("${m.tool_dir}/.mise.backend.toml") ?? ""
+    for line in text.lines() {
+        let at = line.find("=") ?? continue
+        if line[0..at].clone().trim() == "full" { let v = line[at + 1..line.len()].clone().trim().replace("\"", ""); if !v.is_empty() { return v } }
+    }
+    "github:$REPO"
+}
+
+/// The `mise` arguments that move to the newest release and keep following new ones.
+priv fn mise_args(tool: str, any_age: bool) -> Vec<str> {
+    let args = ["upgrade", "$tool@latest", "--bump"]
+    if any_age { args.push("--minimum-release-age"); args.push("0") }
+    args
+}
+
+pub fn update_command(args: Vec<str>) needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Stop } {
+    let spec = Command { name: "check-usage update", to_output: true, help_status: 0, flags: [
+        switch("check", "check if a newer release is available without installing"), text_flag("version", "", "install a specific release tag (default: latest)"),
+        switch("force", "reinstall even if already on the target version, and replace a mise-managed binary in place instead of running mise"),
+        switch("ignore-age", "for mise installs, install the newest release even if it is newer than mise's minimum release age"),
+        switch("no-restart", "do not restart an active systemd user service after updating"), whole_flag("timeout", 120, "download timeout in seconds"),
+    ] }
+    let a = spec.parse(args)?
+    if !a.rest.is_empty() { spec.show(); fail .Status(2) }
+    let seconds = a.whole("timeout")
+    let token = (std.sys.Env.var("GITHUB_TOKEN") ?? "").trim()
+    if token.is_empty() { token = (std.sys.Env.var("GH_TOKEN") ?? "").trim() }
+    let want = a.get("version").trim()
+    let name = asset_name()?
+    let r = find_release(want, token, seconds)?
+    let tag = r.tag_name.clone()
+    if tag.trim().is_empty() { fail .Error("release response did not include a tag name") }
+    let current = same_version(VERSION, tag)
+    if a.on("check") { say(if current { "Up to date ($tag)." } else { "Update available: $VERSION -> $tag${if r.html_url.is_empty() { "" } else { " (${r.html_url})" }}" }); return }
+    let path = own_path()?
+    if current && !a.on("force") {
+        say("Already up to date ($tag).")
+        after_update(stable_path(path), a.on("no-restart"))
+        return
+    }
+    if mise_install(path) is .Some(m) && !a.on("force") {
+        let tool = mise_tool(m)
+        if !want.is_empty() { fail .Error("this binary is managed by mise ($path); run `mise use $tool@${if want.starts_with("v") { want[1..want.len()].clone() } else { want }}` to install a specific release, or rerun with --force to replace it in place") }
+        let line = std.text.join(mise_args(tool, a.on("ignore-age")), " ")
+        if !installed("mise") { fail .Error("check-usage is installed by mise, but mise is not on PATH; run `mise $line`") }
+        let cmd = std.sys.command("mise")
+        cmd.args = mise_args(tool, a.on("ignore-age"))
+        let env = server.environment().filter({ e => !e.starts_with("MISE_YES=") })
+        env.push("MISE_YES=1")
+        cmd.env = .Some(env)
+        cmd.stdout = .Inherit
+        cmd.stderr = .Inherit
+        let o = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => fail .Error("`mise $line` failed: it could not be started") }
+        if o.status is .Code(code) { if code != 0 { fail .Error("`mise $line` failed: exit status $code") } } else { fail .Error("`mise $line` failed: it was stopped") }
+        let latest = "${m.tool_dir}/latest/${m.rel}"
+        let there = std.sys.Fs.exists(latest) ?? false
+        say(if there && same_file(latest, path) { "mise kept check-usage at $VERSION: $tag is newer than mise's minimum release age.\nRerun with --ignore-age to install it now." } else { "Updated check-usage from $VERSION to $tag with mise." })
+        after_update(if there { latest } else { path }, a.on("no-restart"))
+        return
+    }
+    let .Some(asset) = r.assets.find({ x => x.name == name }) else { fail .Error("release $tag does not include $name") }
+    let sum = expected_sum(r, asset, seconds)?
+    let got = download(asset.browser_download_url, "", MAX_DOWNLOAD, seconds) catch { Stop.Error(m) => fail .Error("download $name: $m"), _ => ? }
+    if got.status != 200 { fail .Error("download $name: ${http_problem(got)}") }
+    let actual = std.enc.hex_str(std.crypto.sha256(got.bytes()))
+    if actual != sum { fail .Error("SHA-256 checksum mismatch for $name (got $actual, expected $sum)") }
+    let program = unpack(got.bytes()) catch { Stop.Error(m) => fail .Error("extract check-usage from $name: $m"), _ => ? }
+    let mode: u32 = 0o755
+    if (try std.sys.Fs.stat(path)) is .Ok(info) { mode = (info.mode.to_u32() & 0o777) | 0o111 }
+    let file = std.sys.AtomicFile.create(path, mode) catch { std.sys.IoError { .. } => fail .Error("replace executable $path: cannot write to its folder") }
+    let written = try file.write_all(program)
+    if written.is_err() { std.sys.AtomicFile.abort(move file); fail .Error("replace executable $path: cannot write it") }
+    std.sys.AtomicFile.commit_durable(move file, .Stable) catch { std.sys.IoError { .. } => fail .Error("replace executable $path: cannot move it into place") }
+    say("Updated check-usage from $VERSION to $tag ($path).")
+    if add_alias(path) { say("Created cu symlink -> check-usage.") }
+    after_update(path, a.on("no-restart"))
+}
+
+/// Adds a `cu` link next to `check-usage`. A `cu` that is already there stays as it is.
+pub fn add_alias(path: str) -> bool needs { std.sys.Fs } {
+    if !path.ends_with("/check-usage") { return false }
+    let link = "${path[0..path.len() - 11]}cu"
+    if (try std.sys.Fs.lstat(link)).is_ok() { return false }
+    (try std.sys.Fs.symlink("check-usage", link)).is_ok()
+}
+
+priv fn after_update(binary: str, skip: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if skip { return }
+    match try sync_service(binary) {
+        .Ok(true) => say("Restarted check-usage.service.")
+        .Err(.Error(m)) => warn("warning: binary updated, but restarting check-usage.service failed: $m")
+        _ => {}
+    }
+}

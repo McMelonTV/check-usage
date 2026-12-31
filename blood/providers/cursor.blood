@@ -1,0 +1,120 @@
+/// Cursor's SDK sign-in and the quota calls behind its `/usage` command.
+namespace providers
+
+pub const CURSOR_POLL_SECONDS: i64 = 2
+
+/// The verifier stays in the process that began the sign-in.
+@derive(Eq)
+pub struct CursorLogin { pub id: str, pub verifier: str, pub url: str, pub expires_at: i64 }
+
+priv fn cursor_call<P: std.Json, T: std.Json>(path: str, token: str, body: P) -> T needs { http.Client } fails { Fail } {
+    let headers: Vec<(str, str)> = [
+        ("Accept", "application/json"), ("Connect-Protocol-Version", "1"), ("x-cursor-client-type", "cli"), ("User-Agent", "check-usage"),
+    ]
+    if !token.is_empty() { headers.push(("Authorization", "Bearer $token")) }
+    let req = with_headers(http.ClientRequest.post("https://api2.cursor.sh$path").with_json(body), headers)?
+    // Error bodies may repeat credentials, so they are dropped.
+    decode<T>(send(req, "Cursor $path", true)?, "Cursor $path")?
+}
+
+priv fn dashboard(method: str) -> str { "/aiserver.v1.DashboardService/$method" }
+
+@derive(std.Json) priv struct Nothing {}
+@derive(std.Json) priv struct CuToken { @std.Json(rename: "accessToken") access: str = "" }
+@derive(std.Json) priv struct CuPoll { uuid: str, verifier: str }
+@derive(std.Json) priv struct CuNewKey { name: str = "check-usage", @std.Json(rename: "expiresAt") expires: str }
+@derive(std.Json) priv struct CuKey { @std.Json(rename: "apiKey") key: str = "" }
+
+pub fn cursor_begin(now: i64) -> CursorLogin needs { std.sys.Random } fails { Fail } {
+    let verifier = base64url(random_bytes(32)?)
+    let u = random_bytes(16)?
+    u[6] = (u[6] & 0x0f) | 0x40
+    u[8] = (u[8] & 0x3f) | 0x80
+    let h = std.enc.hex_str(u)
+    let id = "${h[0..8]}-${h[8..12]}-${h[12..16]}-${h[16..20]}-${h[20..32]}"
+    let url = "https://cursor.com/loginDeepControl?"
+    for (k, v) in [("challenge", base64url(std.crypto.sha256(verifier))), ("mode", "login"), ("redirectTarget", "sdk"), ("uuid", id.clone())] { push_pair(mut url, k, v) }
+    CursorLogin { id, verifier, url, expires_at: now + 1_200 }
+}
+
+/// Polls once. `.None` means the browser sign-in is not finished.
+pub fn cursor_poll(s: CursorLogin, now: i64) -> Option<str> needs { http.Client } fails { Fail } {
+    if now >= s.expires_at { fail .Other("Cursor browser login expired; start login again") }
+    let t = cursor_call<CuPoll, CuToken>("/auth/poll", "", CuPoll { uuid: s.id.clone(), verifier: s.verifier.clone() }) catch {
+        Fail.Http { status, .. } if status == 404 => return .None
+        _ => ?
+    }
+    if t.access.is_empty() { fail .Other("Cursor login response is missing an access token") }
+    .Some(t.access)
+}
+
+/// Swaps the browser token for a revocable key that lasts 90 days.
+pub fn cursor_create_key(token: str, now: i64) -> str needs { http.Client } fails { Fail } {
+    let expires = std.text.show((now + 90 * 86_400) * 1000)
+    let k = cursor_call<CuNewKey, CuKey>(dashboard("CreateUserApiKey"), token, CuNewKey { expires })?.key
+    if k.trim().is_empty() { fail .Other("Cursor login returned no API key") }
+    k
+}
+
+priv fn cursor_exchange(key: str) -> str needs { http.Client } fails { Fail } {
+    let t = cursor_call<Nothing, CuToken>("/auth/exchange_user_api_key", key.trim(), Nothing {})?.access
+    if t.is_empty() { fail .Other("Cursor API-key exchange returned no access token") }
+    t
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CursorIdentity {
+    @std.Json(rename: "authId") priv auth: str = ""
+    @std.Json(rename: "workosId") priv workos: str = ""
+    @std.Json(rename: "userId") priv user: i64 = 0
+    pub email: str = ""
+}
+
+pub fn CursorIdentity.account_id(i: CursorIdentity) -> str {
+    if !i.workos.is_empty() { i.workos.clone() } else if !i.auth.is_empty() { i.auth.clone() } else if i.user > 0 { std.text.show(i.user) } else { "" }
+}
+
+pub fn cursor_identity(token: str) -> CursorIdentity needs { http.Client } fails { Fail } {
+    let i = cursor_call<Nothing, CursorIdentity>(dashboard("GetMe"), token, Nothing {})?
+    if i.account_id().is_empty() { fail .Other("Cursor login returned no account identity") }
+    i
+}
+
+@derive(std.Json) priv struct CuPools { @std.Json(rename: "autoPercentUsed") auto: Option<f64>, @std.Json(rename: "apiPercentUsed") api: Option<f64> }
+@derive(std.Json) priv struct CuPeriod { @std.Json(rename: "billingCycleEnd") end: Option<std.json.Value>, @std.Json(rename: "planUsage") pools: Option<CuPools> }
+@derive(std.Json) priv struct CuPlan { @std.Json(rename: "planName") name: str = "", @std.Json(rename: "billingCycleEnd") end: Option<std.json.Value> }
+@derive(std.Json) priv struct CuPlanReply { @std.Json(rename: "planInfo") plan: Option<CuPlan> }
+
+/// Milliseconds sent either as a number or as text.
+priv fn cu_seconds(v: Option<std.json.Value>) -> i64 {
+    let .Some(x) = v else { return 0 }
+    let ms = if x.as_i64() is .Some(n) { n } else { std.num.parse_i64(x.as_str() ?? "") ?? 0 }
+    ms / 1000
+}
+
+priv fn cursor_read(token: str) -> Reading needs { http.Client } fails { Fail } {
+    let now = cursor_call<Nothing, CuPeriod>(dashboard("GetCurrentPeriodUsage"), token, Nothing {})?
+    let .Some(pools) = now.pools else { fail .Other("Cursor account does not expose individual model-pool quotas") }
+    // The plan name is optional, as in Cursor's own CLI.
+    let plan: Option<CuPlan> = try { cursor_call<Nothing, CuPlanReply>(dashboard("GetPlanInfo"), token, Nothing {})?.plan } catch { Fail.Http { .. } | Fail.SignIn(_) | Fail.Other(_) => .None }
+    let end = cu_seconds(now.end)
+    let name = ""
+    if plan is .Some(p) { name = p.name.clone(); if end <= 0 { end = cu_seconds(p.end) } }
+    let reset: Option<i64> = if end > 0 { .Some(end) } else { .None }
+    Reading { plan: name, metrics: .Some([
+        percentage("monthly", "CURSOR MODELS", pools.auto, reset, "Cursor models"),
+        percentage("monthly", "OTHER MODELS", pools.api, reset, "Other models"),
+    ]) }
+}
+
+/// Reads usage with the cached bearer in `token`, renewing it from `key` when needed.
+pub fn cursor_fetch(key: str, mut token: str, now: i64) -> Reading needs { http.Client } fails { Fail } {
+    if key.trim().is_empty() { fail .SignIn("Cursor API key missing; sign in again") }
+    let cached = jwt_expiry(token) > now + 300
+    if !cached { token = cursor_exchange(key)? }
+    cursor_read(token) catch {
+        // A bearer can be revoked before it expires. Retry once with a fresh one.
+        Fail.Http { status, .. } if cached && (status == 401 || status == 403) => { token = cursor_exchange(key)?; cursor_read(token)? }
+        _ => ?
+    }
+}

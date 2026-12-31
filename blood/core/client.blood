@@ -1,0 +1,222 @@
+/// The paired-device client. Provider credentials never cross this transport.
+namespace usage
+
+priv const SERVER_HEADER: str = "X-Check-Usage-Server-ID"
+priv const MAX_REPLY: u64 = 4_194_304
+
+/// Saved by pairing in `client.json`, shared with the Go client.
+@derive(std.Json, Eq)
+pub struct Connection {
+    pub url: str = ""
+    pub token: str = ""
+    pub server_id: str = ""
+}
+
+@derive(std.Json) priv struct PairRequest { code: str }
+@derive(std.Json) priv struct PairReply { server_id: str = "", token: str = "" }
+@derive(std.Json) pub struct AccountParams { pub account: str, pub refresh: bool }
+@derive(std.Json) priv struct Empty {}
+@derive(std.Json) priv struct RpcRequest<P> { jsonrpc: str = "2.0", id: u64 = 1, method: str, params: P }
+
+pub fn config_dir() -> str needs { std.sys.Env } {
+    std.path.join(std.sys.Env.var("HOME") ?? ".", ".config/check-usage")
+}
+
+pub fn default_connection_path() -> str needs { std.sys.Env } { std.path.join(config_dir(), "client.json") }
+
+/// Checks a connection and returns it with a canonical origin.
+pub fn checked_connection(c: Connection) -> Connection fails { Refused } {
+    let url = validate_url(c.url)?
+    if c.token.trim().is_empty() { fail Refused { message: "device token missing; pair this device with the server" } }
+    Connection { url, token: c.token.clone(), server_id: c.server_id.clone() }
+}
+
+pub fn load_connection(path: str) -> Connection needs { std.sys.Fs } fails { Refused } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => fail Refused { message: "server connection is not configured; run check-usage connect" }
+    }
+    let c = from_json<Connection>(text) catch { std.json.Bad { .. } => fail Refused { message: "invalid server connection config" } }
+    checked_connection(c)?
+}
+
+/// Creates `path` readable only by its owner, with any missing parents.
+pub fn private_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path.is_empty() || std.sys.Fs.exists(path)? { return }
+    let above = std.path.parent(path) ?? "."
+    if !above.is_empty() { private_dir(above)? }
+    std.sys.Fs.create_dir_mode(path, 0o700) catch {
+        std.sys.IoError { kind, .. } if kind is .Exists => ()
+        _ => ?
+    }
+}
+
+/// Replaces `path` in one step with a file only its owner can read, and waits until it is on disk.
+pub fn save_private(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    private_dir(std.path.parent(path) ?? ".")?
+    let file = std.sys.AtomicFile.create(path, 0o600)?
+    try { file.write_all(text)? } catch { e => { std.sys.AtomicFile.abort(move file); fail e } }
+    std.sys.AtomicFile.commit_durable(move file, .Stable)?
+}
+
+/// Indented JSON, for files people may open.
+pub fn pretty<T: std.Json>(value: T) -> str {
+    let text = std.json.encode(value)
+    std.json.format_pretty(text) ?? text
+}
+
+pub fn save_connection(path: str, c: Connection) needs { std.sys.Fs } fails { Refused, std.sys.IoError } {
+    save_private(path, pretty(checked_connection(c)?))?
+}
+
+/// Explains a reply that did not come from the paired server. A proxy error page has no server
+/// header, so it means "unavailable" and not "changed".
+priv fn check_identity(server_id: str, r: http.ClientResponse) fails { Refused } {
+    if server_id.is_empty() { return }
+    match r.header(SERVER_HEADER) {
+        .Some(got) => if got != server_id { fail Refused { message: "server identity changed; reconnect explicitly" } }
+        .None => {
+            if r.status == 200 { fail Refused { message: "response did not come from a check-usage server; check the server URL" } }
+            fail Refused { message: "usage server is unavailable (HTTP ${r.status} from proxy); is `check-usage server serve` running?" }
+        }
+    }
+}
+
+priv fn reason(kind: http.RequestError) -> str {
+    match kind {
+        .Connect { detail } | .Transport { detail } | .BodyRead { detail } => detail.clone()
+        .Dns { host, .. } => "could not find $host"
+        .Tls { detail, .. } => "secure connection failed ($detail)"
+        .Timeout { .. } => "it took too long to answer"
+        .Cancelled => "the request was cancelled"
+        other => std.text.show(other)
+    }
+}
+
+/// Sends one request. Redirects are never followed, so the token stays with the paired server.
+priv fn send(move req: http.ClientRequest, server_id: str, seconds: i64 = 120) -> str needs { http.Client } fails { Refused } {
+    let ms: u64 = if seconds > 0 && seconds < 86_400 { seconds.to_u64() * 1_000 } else { 86_400_000 }
+    let timed = req
+        .with_timeout(http.ClientTimeout { connect_ms: std.num.min(ms, 30_000), headers_ms: ms, total_ms: ms, idle_ms: ms })
+        .with_max_response_bytes(MAX_REPLY)
+        .with_header("Accept", "application/json")?.with_header("User-Agent", "check-usage/1.0.0")? catch { _ => fail Refused { message: "invalid request header" } }
+    let r = http.Client.execute(timed) catch {
+        http.ClientError.Request { kind, .. } => fail Refused { message: "cannot reach usage server: ${reason(kind)}" }
+        http.ClientError.Response { .. } => fail Refused { message: "cannot read bounded server response" }
+    }
+    check_identity(server_id, r)?
+    if r.status == 401 { fail Refused { message: "device authorization rejected; pair again or check whether this device was revoked" } }
+    if r.status == 403 { fail Refused { message: "this device does not have permission for that server operation" } }
+    if r.status != 200 { fail Refused { message: "usage server returned HTTP ${r.status}" } }
+    r.text() catch { _ => fail Refused { message: "usage server returned invalid JSON" } }
+}
+
+/// Exchanges a one-time code for this device's token.
+pub fn pair(address: str, code: str) -> Connection needs { http.Client } fails { Refused } {
+    let url = validate_url(address)?
+    let req = http.ClientRequest.post("$url/v1/pair").with_json(PairRequest { code: code.trim() })
+    let text = send(move req, "")?
+    let reply = from_json<PairReply>(text) catch {
+        std.json.Bad { .. } => fail Refused { message: "usage server returned invalid JSON" }
+    }
+    if reply.server_id.is_empty() || reply.token.is_empty() {
+        fail Refused { message: "server returned an incomplete pairing response" }
+    }
+    Connection { url, token: reply.token, server_id: reply.server_id }
+}
+
+/// A JSON-RPC error from the server.
+@derive(Eq, Show)
+pub struct Rejected { pub code: i64, pub message: str }
+
+/// Calls one JSON-RPC method and decodes its result.
+pub fn call<P: std.Json, T: std.Json>(c: Connection, method: str, move params: P, seconds: i64 = 120) -> T needs { http.Client } fails { Refused } {
+    call_coded<P, T>(c, method, move params, seconds) catch {
+        Rejected { message, .. } => fail Refused { message }
+        Refused { message } => fail Refused { message }
+    }
+}
+
+priv fn call_coded<P: std.Json, T: std.Json>(c: Connection, method: str, move params: P, seconds: i64) -> T needs { http.Client } fails { Refused, Rejected } {
+    let body = std.json.encode(RpcRequest<P> { method: method.clone(), params: move params })
+    let req = http.ClientRequest.post("${c.url}/v1/rpc").with_json_body(body)
+        .with_bearer(c.token) catch { _ => fail Refused { message: "device token is not valid; pair again" } }
+    let text = send(move req, c.server_id, seconds)?
+    try {
+        let doc = std.json.Cursor.new(text)
+        if doc.str_or("jsonrpc", "")? != "2.0" || doc.u64_or("id", 0)? != 1 {
+            fail Refused { message: "invalid usage server RPC envelope" }
+        }
+        if doc.opt_field("error")? is .Some(e) {
+            let detail = if e.opt_field("data")? is .Some(d) { d.as_str() ?? "" } else { "" }
+            fail Rejected { code: e.i64_or("code", 0)?, message: if detail.is_empty() { e.str_or("message", "usage server error")? } else { detail } }
+        }
+        from_json<T>(std.text.from_utf8_lossy(doc.field("result")?.raw()?))?
+    } catch {
+        std.json.Bad { .. } => fail Refused { message: "invalid usage server result" }
+        _ => ?
+    }
+}
+
+pub fn fetch_usage(c: Connection, refresh: bool, seconds: i64 = 120) -> Vec<UsageResult> needs { http.Client } fails { Refused } {
+    call<AccountParams, Vec<UsageResult>>(c, "usage.get", AccountParams { account: "", refresh }, seconds)?
+}
+
+@derive(std.Json) priv struct Force { force: bool = true }
+
+/// Refreshes every account now. Returns false with the results of a normal refresh when the server
+/// predates forced ones.
+pub fn force_usage(c: Connection, seconds: i64 = 120) -> (Vec<UsageResult>, bool) needs { http.Client } fails { Refused } {
+    try { (call_coded<Force, Vec<UsageResult>>(c, "usage.get", Force {}, seconds)?, true) } catch {
+        Rejected { code, .. } if code == -32602 => (fetch_usage(c, true, seconds)?, false)
+        Rejected { message, .. } => fail Refused { message }
+        Refused { message } => fail Refused { message }
+    }
+}
+
+pub fn fetch_resets(c: Connection, account: str, seconds: i64 = 120) -> ResetCreditsResult needs { http.Client } fails { Refused } {
+    call<AccountParams, ResetCreditsResult>(c, "resets.get", AccountParams { account: account.clone(), refresh: true }, seconds)?
+}
+
+pub fn fetch_accounts(c: Connection) -> Vec<Account> needs { http.Client } fails { Refused } { call<Empty, Vec<Account>>(c, "accounts.list", Empty {})? }
+
+@derive(std.Json, Eq, Show) pub struct ThisDevice { pub id: str = "", pub name: str = "", pub access: str = "" }
+@derive(std.Json, Eq, Show) pub struct Info { pub server_id: str = "", pub protocol_version: str = "", pub device: ThisDevice = ThisDevice {} }
+
+/// Checks that the server is the paired one and speaks this protocol.
+pub fn fetch_info(c: Connection) -> Info needs { http.Client } fails { Refused } {
+    let req = http.ClientRequest.get("${c.url}/v1/info").with_bearer(c.token) catch { _ => fail Refused { message: "device token is not valid; pair again" } }
+    let text = send(move req, c.server_id)?
+    let i = from_json<Info>(text) catch { std.json.Bad { .. } => fail Refused { message: "usage server returned invalid JSON" } }
+    if i.server_id.is_empty() || !i.protocol_version.starts_with("2.") { fail Refused { message: "usage server protocol is incompatible" } }
+    if !c.server_id.is_empty() && c.server_id != i.server_id { fail Refused { message: "server identity changed; reconnect explicitly" } }
+    i
+}
+
+/// The last results from a server, so a client can show something before it connects. Shared with the Go client.
+@derive(std.Json) pub struct SavedResults { pub server_id: str = "", pub results: Option<Vec<UsageResult>> = .None }
+
+pub fn results_path(connection_path: str) -> str { std.path.join(std.path.parent(connection_path) ?? ".", "client-display/usage-cache.json") }
+
+pub fn save_results(path: str, server_id: str, results: Vec<UsageResult>) needs { std.sys.Fs } {
+    save_private(path, std.json.encode(SavedResults { server_id: server_id.clone(), results: .Some(results.clone()) })) ?? ()
+}
+
+pub fn saved_results(path: str, server_id: str) -> Vec<UsageResult> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) ?? ""
+    let r = from_json<SavedResults>(text) catch { std.json.Bad { .. } => return [] }
+    if r.server_id != server_id { return [] }
+    if r.results is .Some(list) { list.clone() } else { [] }
+}
+
+@derive(std.Json) priv struct NewName { account: str, new_name: str }
+@derive(std.Json) priv struct Changed { action: str = "" }
+
+pub fn rename_account(c: Connection, account: str, name: str, seconds: i64 = 120) needs { http.Client } fails { Refused } {
+    let _ = call<NewName, Changed>(c, "accounts.rename", NewName { account: account.clone(), new_name: name.clone() }, seconds)?
+}
+
+@derive(std.Json) priv struct OneAccount { account: str }
+
+pub fn remove_account(c: Connection, account: str, seconds: i64 = 120) needs { http.Client } fails { Refused } {
+    let _ = call<OneAccount, Changed>(c, "accounts.remove", OneAccount { account: account.clone() }, seconds)?
+}

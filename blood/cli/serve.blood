@@ -1,0 +1,190 @@
+/// `check-usage server`: running the server and managing it on its own machine.
+namespace check_usage
+
+priv const SERVER_USAGE: str = "Usage:
+  check-usage server [--config path] setup
+  check-usage server [--config path] serve
+  check-usage server [--config path] pair [device-name] [--allow-account-changes] [--url https://...]
+  check-usage server [--config path] devices [list [--json] | create <name> | revoke <id-or-name>]
+  check-usage server [--config path] accounts <add|list|native|login|reauth|rename|remove> [flags]
+  check-usage server [--config path] service <install|status|uninstall>
+  check-usage server [--config path] init
+  check-usage server [--config path] api [flags] <method|serve>"
+
+priv fn show_pairing(url: str, code: str, picture: bool) needs { std.sys.Env, std.sys.Stdio } {
+    say("")
+    let web = (try usage.format_web_invite(url, code)).ok()
+    let app = (try usage.format_invite(url, code)).ok()
+    if web is .Some(w) && app is .Some(link) {
+        if picture { if encode_qr(w) is .Some(q) { say("${q.draw((std.sys.Env.var("NO_COLOR") ?? "").is_empty())}QR code encodes the web link (scan with the phone camera; the page opens the Android app).\n") } }
+        say("Web / Panes link (phone camera, browser, Panes):\n  $w\n\nApp link (Android, `cu connect`):\n  $link\n\nEither link can be pasted into `cu connect` or the Android Server dialog.\n\nOr enter manually:\n  Server URL:   $url\n  Pairing code: $code")
+        warn("\nExpires in 10 minutes and can be used once.")
+        return
+    }
+    say(code)
+    warn("Pairing expires in ten minutes and can be used once.\nTip: run `tailscale serve --bg http://127.0.0.1:8787` (or `--https=8787` if port 443 is already in use) or pass `--url https://...` to include a QR code and pairing links.")
+}
+
+priv fn pair_command(path: str, c: server.Config, args: Vec<str>) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { Stop } {
+    // The name may come before or after the flags.
+    let lead = !args.is_empty() && !args[0].starts_with("-")
+    let a = Command { name: "server pair", flags: [
+        text_flag("name", "", "device name (e.g. phone, laptop)"), switch("allow-account-changes", "allow this device to rename/remove shared accounts"),
+        text_flag("url", "", "server HTTPS origin to embed in the pairing link and QR code"), text_flag("out", "", "write one-time pairing code to a private file"),
+        switch("no-qr", "omit the terminal QR code"), switch("code-only", "print only the raw pairing code"),
+    ] }.parse(if lead { args.slice(1, args.len()) } else { args.clone() })?
+    if a.rest.len() > 1 || (a.rest.len() == 1 && (lead || !a.get("name").is_empty())) { fail .Usage("usage: check-usage server pair [device-name] [--allow-account-changes] [--url https://...] [--no-qr] [--code-only] [--out path]") }
+    let name = a.get("name").trim()
+    if name.is_empty() { name = if lead { args[0].trim() } else { a.at(0).trim() } }
+    let to_file = !a.get("out").is_empty()
+    if name.is_empty() { name = if interactive() && !a.on("code-only") && !to_file { prompt("Device name (e.g. phone, laptop)", "device") catch { _ => fail .Status(1) } } else { "device" } }
+    let url = a.get("url").trim()
+    if !url.is_empty() {
+        url = usage.validate_url(url) catch { usage.Refused { message } => fail .Bad(message) }
+        if c.public_url != url { let new = c.clone(); new.public_url = url.clone(); server.save_config(path, new) ?? () }
+    }
+    let code = or_stop(try server.create_pairing(c, name, a.on("allow-account-changes"), server.now_seconds()))?
+    if to_file {
+        write_new(a.get("out"), "$code\n") catch { std.sys.IoError { .. } => fail .Error("cannot create pairing code file") }
+        say("Pairing code written to ${a.get("out")}")
+        warn("Pairing expires in ten minutes and can be used once.")
+        return
+    }
+    if a.on("code-only") || !std.sys.Stdio.is_tty(1) { say(code); warn("Pairing expires in ten minutes and can be used once."); return }
+    show_pairing(if url.is_empty() { public_url(c) } else { url }, code, !a.on("no-qr"))
+}
+
+/// Creates a file only its owner can read. An existing file is never replaced or followed.
+priv fn write_new(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+    let r = try std.sys.Fs.write_all(fd, std.bytes.of_str(text))
+    std.sys.Fs.close(move fd)?
+    r?
+}
+
+priv fn devices_command(c: server.Config, args: Vec<str>) needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { Stop } {
+    let kind = args.get_cloned(0) ?? ""
+    if kind == "create" {
+        if args.len() != 2 || args[1].trim().is_empty() || args[1].starts_with("-") { fail .Usage("usage: check-usage server devices create <name>") }
+        let d = or_stop(try server.add_device(c, args[1], "read", server.now_seconds()))?
+        say(d.token)
+        warn("Read-only token for ${d.device.name}. It is not shown again; send it as a bearer token.")
+        return
+    }
+    if kind == "revoke" {
+        if args.len() != 2 { fail .Usage("usage: check-usage server devices revoke <device-id-or-name>") }
+        or_stop(try server.revoke_device(c, args[1]))?
+        say("Device revoked.")
+        return
+    }
+    let line = "usage: check-usage server devices [list [--json] | create <name> | revoke <device-id-or-name>]"
+    let a = Command { name: "server devices list", after: line.clone(), flags: [switch("json", "output devices as JSON")] }.parse(if kind == "list" { args.slice(1, args.len()) } else { args.clone() })?
+    if !a.rest.is_empty() { fail .Usage(line) }
+    let all = or_stop(try server.list_devices(c))?
+    if a.on("json") { say(std.json.encode(all)); return }
+    if all.is_empty() { say("No paired devices yet. Run `check-usage server pair <name>` to pair one."); return }
+    let rows: Vec<Vec<str>> = []
+    for d in all { rows.push([d.name.clone(), d.access.clone(), if d.created_at > 0 { local_text(d.created_at, "%F %H:%M") } else { "-" }, d.id.clone()]) }
+    std.sys.Stdio.write_out(simple_table(["NAME", "ACCESS", "PAIRED", "ID"], rows)) ?? ()
+}
+
+/// The setup wizard. A closed terminal ends it quietly; what was saved stays.
+priv fn setup_command(path: str, args: Vec<str>)
+    needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Tty } fails { Stop } {
+    if !args.is_empty() { fail .Usage("usage: check-usage server setup") }
+    if !interactive() { fail .Bad("server setup is interactive and requires a terminal") }
+    say("check-usage homelab server setup\n")
+    let (c, new) = or_stop(try server.ensure_config(path))?
+    say("${if new { "Initialized server config:" } else { "Using existing server config:" }} $path")
+    let v = c.vault()
+    let have = or_stop(try v.load())?
+    for (driver, provider, name) in [("agy", "antigravity", "Google"), ("codex", "codex", "OpenAI")] {
+        if !installed(driver) { continue }
+        if have.any({ a => a.provider == provider && a.auth_data.native_cli is .Some(n) && n.driver == driver }) { say("Native $driver CLI already registered."); continue }
+        if yes_no("Detected signed-in ${usage.quoted(driver)} CLI on PATH. Register it?", true) catch { _ => return } {
+            if (try add_native(v, provider, driver, name)) is .Err(.Error(m)) { warn("  error: $m") }
+        }
+    }
+    say("")
+    while setup_menu(v) catch { _ => return } {}
+
+    say("")
+    let url = serving_at(c.listen)
+    if !url.is_empty() { say("Tailscale Serve is already exposing this server at: $url") }
+    else if !installed("tailscale") { say("Tailscale CLI not found. Expose http://${c.listen} over your tailnet or pass --url when pairing.") }
+    else if yes_no("Expose server over Tailscale HTTPS (tailscale serve --bg http://${c.listen})?", true) catch { _ => return } {
+        match try expose(c.listen) {
+            .Ok(origin) => { url = origin.clone(); say(if origin.is_empty() { "  Tailscale Serve configured." } else { "  Exposed at: $origin" }) }
+            .Err(.Error(m)) => warn("  warning: $m\n  You can run manually later: tailscale serve --bg http://${c.listen}")
+            .Err(_) => {}
+        }
+    }
+    if !url.is_empty() && c.public_url != url { c.public_url = url.clone(); server.save_config(path, c) ?? () }
+
+    let running = false
+    if has_systemd() {
+        say("")
+        if yes_no("Install and start systemd user service so the server stays running?", true) catch { _ => return } {
+            match try install_service(path) {
+                .Ok(unit) => {
+                    running = true
+                    say("  Installed and started: $unit\n  Logs: journalctl --user -u check-usage.service -f")
+                    let advice = keep_running()
+                    if !advice.is_empty() { warn("  warning: $advice") }
+                }
+                .Err(.Error(m)) => warn("  warning: $m")
+                .Err(_) => {}
+            }
+        }
+    }
+    let own = usage.default_connection_path()
+    if !(std.sys.Fs.exists(own) ?? true) { if (try local_client(c, own)) is .Ok(x) { say("Connected local CLI client to: ${x.url}") } }
+    say("")
+    let paired: Result<(), Stop> = try {
+        if yes_no("Generate a pairing QR code / link for a device now?", true)? {
+            let name = prompt("  Device name (e.g. phone, laptop)", "phone")?
+            let write = yes_no("  Allow this device to rename/remove shared accounts?", false)?
+            match try server.create_pairing(c, name, write, server.now_seconds()) {
+                .Ok(code) => show_pairing(public_url(c), code, true)
+                .Err(e) => warn("  error: ${e.message}")
+            }
+        }
+    }
+    let _ = paired
+    say("\nSetup complete!")
+    if !running { say("  Start the server:    check-usage server serve") }
+    say("  Pair more devices:   check-usage server pair <device-name>\n  Add more accounts:   check-usage server setup")
+}
+
+pub fn server_command(args: Vec<str>)
+    needs { http.Client, server.Native, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.Tty, std.tasks.Tasks }
+    fails { Stop } {
+    let a = Command { name: "server", flags: [text_flag("config", server.default_config_path(), "server configuration file")] }.parse(args)?
+    let path = a.get("config")
+    let kind = a.at(0)
+    let rest = if a.rest.is_empty() { [] } else { a.rest.slice(1, a.rest.len()) }
+    match kind {
+        "" if a.rest.is_empty() => { say(SERVER_USAGE); fail .Status(2) }
+        "help" => { say(SERVER_USAGE); return }
+        "setup" => { setup_command(path, rest)?; return }
+        "init" => {
+            if !rest.is_empty() { fail .Status(2) }
+            if std.sys.Fs.exists(path) ?? true { fail .Error("server config already exists") }
+            let _ = or_stop(try server.ensure_config(path))?
+            say("Created server configuration: $path")
+            return
+        }
+        _ => {}
+    }
+    let (c, new) = or_stop(try server.ensure_config(path))?
+    if new { warn("Initialized server configuration: $path") }
+    match kind {
+        "serve" => { if !rest.is_empty() { fail .Status(2) }; or_stop(try server.serve(c, std.sys.Env.var(BINARY_ENV) ?? ""))? }
+        "pair" => pair_command(path, c, rest)?
+        "devices" => devices_command(c, rest)?
+        "accounts" => server_accounts_command(c, rest)?
+        "service" => service_command(path, rest)?
+        "api" => server_api_command(c, rest)?
+        _ => { warn("unknown server command: $kind"); say(SERVER_USAGE); fail .Status(2) }
+    }
+}

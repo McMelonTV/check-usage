@@ -1,0 +1,166 @@
+/// Turns server results into display rows, with the same rules as the Go dashboard.
+namespace usage
+
+pub const STALE_AFTER_MS: i64 = 1_800_000
+
+@derive(Copy, Eq, Show)
+pub enum Slot { Session, Weekly, Monthly }
+
+pub const SLOTS: [Slot; 3] = [Slot.Session, Slot.Weekly, Slot.Monthly]
+
+pub fn Slot.id(s: Slot) -> str {
+    match s {
+        .Session => "session"
+        .Weekly => "weekly"
+        .Monthly => "monthly"
+    }
+}
+
+pub fn Slot.label(s: Slot) -> str {
+    match s {
+        .Session => "SESSION (~5h)"
+        .Weekly => "WEEKLY"
+        .Monthly => "MONTHLY"
+    }
+}
+
+priv fn rank(slot: str) -> Option<u64> {
+    match slot {
+        "session" => .Some(0)
+        "weekly" => .Some(1)
+        "monthly" => .Some(2)
+        _ => .None
+    }
+}
+
+@derive(Eq, Show)
+pub struct Row {
+    pub id: str
+    pub name: str
+    pub provider_id: str
+    pub provider: str
+    pub email: str
+    pub plan: str
+    pub metrics: Vec<Metric> = []
+    pub resets: Option<i64> = .None
+    pub resets_expire_at: Option<i64> = .None
+    pub supports_resets: bool = false
+    pub stale: bool = false
+    pub unavailable: bool = false
+}
+
+priv fn first_non_empty(a: str, b: str) -> str {
+    if a.trim().is_empty() { b.clone() } else { a.clone() }
+}
+
+priv fn is_old(fetched_ms: Option<i64>, now_ms: i64) -> bool {
+    if fetched_ms is .Some(at) { at > 0 && now_ms - at > STALE_AFTER_MS } else { false }
+}
+
+pub fn row_from(r: UsageResult, now_ms: i64) -> Row {
+    let failed = !r.error.is_empty()
+    let metrics = r.metrics.clone()
+    if r.account.provider == "cursor" {
+        for m in mut metrics {
+            if m.scope == "Cursor models" || m.scope == "Other models" { m.slot = "monthly" }
+        }
+    }
+    let row = Row {
+        id: r.account.id.clone()
+        name: r.account.name.clone()
+        provider_id: r.account.provider.clone()
+        provider: provider_name(r.account.provider)
+        email: first_non_empty(r.account.email, "-")
+        plan: first_non_empty(r.account.plan_type, default_plan(r.account.provider))
+        unavailable: failed && metrics.is_empty()
+        metrics: move metrics
+        supports_resets: supports_resets(r.account.provider)
+        stale: failed || is_old(r.fetched_at_epoch_millis, now_ms)
+    }
+    if r.snapshot is .Some(s) {
+        if s.credits is .Some(c) {
+            row.resets = .Some(c.available_count)
+            row.resets_expire_at = c.earliest_expiry_epoch_seconds
+        }
+    }
+    row
+}
+
+/// Rows grouped by provider display name, then ordered by account name.
+pub fn rows_from(results: Vec<UsageResult>, now_ms: i64) -> Vec<Row> {
+    let rows: Vec<Row> = []
+    for r in results { rows.push(row_from(r, now_ms)) }
+    rows.sort_by { a, b =>
+        let by_provider = std.text.ascii_lower_str(a.provider).cmp(std.text.ascii_lower_str(b.provider))
+        if by_provider is .Equal {
+            std.text.ascii_lower_str(a.name).cmp(std.text.ascii_lower_str(b.name))
+        } else { by_provider }
+    }
+    rows
+}
+
+pub fn metric_for(metrics: Vec<Metric>, slot: Slot) -> Option<Metric> {
+    let want = slot.id()
+    for m in metrics { if m.slot == want { return .Some(m.clone()) } }
+    .None
+}
+
+pub fn percent(value: f64) -> f64 { std.num.clamp(value, 0.0, 100.0) }
+
+/// Splits overlapping model families into child rows that each hold one metric per slot.
+pub fn metric_rows(row: Row) -> Vec<Vec<Metric>> {
+    let seen = Set.new<str>()
+    let multiple = false
+    for m in row.metrics { if !seen.insert(m.slot.clone()) { multiple = true } }
+    if !multiple { return [row.metrics.clone()] }
+    let parts: Vec<Vec<Metric>> = []
+    for m in row.metrics {
+        let at: Option<u64> = .None
+        for i in 0..parts.len() {
+            if at.is_none() && parts[i][0].scope == m.scope && !parts[i].any({ x => x.slot == m.slot }) {
+                at = .Some(i)
+            }
+        }
+        if at is .Some(i) { parts[i].push(m.clone()) } else { parts.push([m.clone()]) }
+    }
+    parts
+}
+
+pub fn has_groups(row: Row) -> bool {
+    groups_metrics(row.provider_id) && row.metrics.any({ m => !m.scope.is_empty() })
+}
+
+/// A window is blocked when a longer one that also covers it is used up.
+pub fn is_blocked(row: Row, target: Metric) -> bool {
+    let .Some(own) = rank(target.slot) else { return false }
+    let antigravity = row.provider_id == "antigravity"
+    // A scoped limit elsewhere is blocked only by a longer shared limit.
+    let floor = if !antigravity && !target.scope.is_empty() { 0 } else { own }
+    for m in row.metrics {
+        let applies = if antigravity { m.scope == target.scope } else { m.scope.is_empty() }
+        if !applies { continue }
+        if rank(m.slot) is .Some(r) && r > floor && m.used_percent is .Some(u) && percent(u) >= 100.0 {
+            return true
+        }
+    }
+    false
+}
+
+/// Compact time left: `6d7h`, `4h52m`, `54m` or `now`.
+pub fn countdown(at: i64, now: i64) -> str {
+    let left = at - now
+    if left < 60 { return "now" }
+    let days = left / 86_400
+    let hours = left % 86_400 / 3_600
+    let minutes = left % 3_600 / 60
+    if days > 0 { return if hours > 0 { "${days}d${hours}h" } else { "${days}d" } }
+    if hours > 0 { return if minutes > 0 { "${hours}h${minutes}m" } else { "${hours}h" } }
+    "${minutes}m"
+}
+
+/// A percentage without decimals. An exact half goes to the even number, as Go prints it.
+pub fn whole(v: f64) -> str {
+    let n = v.to_i64()
+    let rest = v - n.to_f64()
+    std.text.show(if rest > 0.5 || (rest == 0.5 && n % 2 == 1) { n + 1 } else { n })
+}

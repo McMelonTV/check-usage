@@ -1,0 +1,91 @@
+/// The server's JSON contract. Field names and omissions match the Go server.
+namespace usage
+
+/// A credential-free saved account.
+@derive(std.Json, Eq, Show)
+pub struct Account {
+    pub id: str
+    pub name: str
+    pub provider: str
+    @std.Json(omit_empty: true) pub email: str = ""
+    @std.Json(omit_empty: true) pub plan_type: str = ""
+    pub auth_type: str = ""
+}
+
+/// One provider limit. A scoped metric borrows its slot for display only.
+@derive(std.Json, Eq, Show)
+pub struct Metric {
+    pub kind: str
+    pub slot: str
+    pub label: str
+    @std.Json(omit_empty: true) pub used_percent: Option<f64> = .None
+    @std.Json(omit_empty: true) pub reset_at: Option<i64> = .None
+    @std.Json(omit_empty: true) pub text: str = ""
+    @std.Json(omit_empty: true) pub scope: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CreditMetric {
+    pub available_count: i64
+    @std.Json(omit_empty: true) pub total_earned_count: Option<i64> = .None
+    @std.Json(omit_empty: true) pub earliest_expiry_epoch_seconds: Option<i64> = .None
+}
+
+/// One rate-limit window, as the Android app reads it.
+@derive(std.Json, Eq, Show)
+pub struct Window {
+    pub kind: str
+    pub label: str
+    @std.Json(omit_empty: true) pub used_percent: Option<f64> = .None
+    @std.Json(omit_empty: true) pub remaining_percent: Option<f64> = .None
+    @std.Json(omit_empty: true) pub reset_at: Option<i64> = .None
+    @std.Json(omit_empty: true) pub window_seconds: Option<i64> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Snapshot {
+    @std.Json(omit_empty: true) pub plan_type: str = ""
+    pub windows: Vec<Window> = []
+    pub fetched_at_epoch_millis: i64 = 0
+    @std.Json(omit_empty: true) pub credits: Option<CreditMetric> = .None
+    @std.Json(omit_empty: true) pub credits_error: str = ""
+}
+
+/// One account's usage, or the reason it is missing.
+@derive(std.Json, Eq, Show)
+pub struct UsageResult {
+    pub account: Account
+    @std.Json(omit_empty: true) pub fetched_at_epoch_millis: Option<i64> = .None
+    @std.Json(omit_empty: true) pub retry_at_epoch_millis: Option<i64> = .None
+    /// Set while the provider's own rate limit holds back every refresh, including a forced one.
+    @std.Json(omit_empty: true) pub rate_limited_until_epoch_millis: Option<i64> = .None
+    @std.Json(omit_empty: true) pub source: str = ""
+    @std.Json(omit_empty: true) pub snapshot: Option<Snapshot> = .None
+    @std.Json(omit_empty: true) pub metrics: Vec<Metric> = []
+    pub cached: bool = false
+    @std.Json(omit_empty: true) pub error: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ResetCredit {
+    pub status: str = ""
+    pub title: str = ""
+    pub granted_at: str = ""
+    pub expires_at: str = ""
+    pub redeem_started_at: str = ""
+    pub redeemed_at: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ResetCredits {
+    pub available_count: i64 = 0
+    @std.Json(omit_empty: true) pub total_earned_count: Option<i64> = .None
+    pub credits: Vec<ResetCredit> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ResetCreditsResult {
+    pub account: Account
+    @std.Json(omit_empty: true) pub credits: Option<ResetCredits> = .None
+    pub cached: bool = false
+}

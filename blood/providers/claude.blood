@@ -1,0 +1,230 @@
+namespace providers
+
+priv const CLAUDE_CLIENT: str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
+priv const CLAUDE_TOKENS: str = "https://platform.claude.com/v1/oauth/token"
+priv const CLAUDE_REDIRECT: str = "https://platform.claude.com/oauth/code/callback"
+priv const CLAUDE_SCOPES: str = "user:profile user:inference"
+priv const CLAUDE_UNAVAILABLE: str = "Claude usage is unavailable for this organization (no active subscription or OAuth disabled)"
+/// The usage endpoint is tightly limited, so it is read at most this often.
+pub const CLAUDE_INTERVAL: i64 = 300
+
+/// `expires_at` is unix seconds, or 0 when unknown.
+@derive(Eq)
+pub struct ClaudeTokens { pub access: str, pub refresh: str, pub expires_at: i64 = 0 }
+
+@derive(std.Json) priv struct ClWindow { utilization: Option<f64>, resets_at: Option<str> }
+@derive(std.Json) priv struct ClModel { display_name: str = "" }
+@derive(std.Json) priv struct ClScope { model: Option<ClModel> }
+@derive(std.Json) priv struct ClLimit { kind: str = "", percent: Option<f64>, resets_at: Option<str>, scope: Option<ClScope> }
+@derive(std.Json) pub struct ClaudeUsage {
+    priv five_hour: Option<ClWindow>
+    priv seven_day: Option<ClWindow>
+    priv limits: Option<Vec<ClLimit>>
+    /// The banked-reset block. Kept loose so a malformed one never hides the usage windows.
+    priv cedar_ember: Option<std.json.Value>
+}
+
+priv fn when(text: Option<str>) -> Option<i64> { if text is .Some(t) { unix(t) } else { .None } }
+
+priv fn model_name(l: ClLimit) -> str {
+    if l.scope is .Some(s) && s.model is .Some(m) { m.display_name.trim() } else { "" }
+}
+
+/// A window from the structured list, or from the older top-level field.
+priv fn window(limits: Vec<ClLimit>, kind: str, slot: str, old: Option<ClWindow>) -> usage.Metric {
+    let label = std.text.ascii_upper_str(slot)
+    for l in limits { if l.kind == kind && l.percent.is_some() { return percentage(slot, label, l.percent, when(l.resets_at)) } }
+    if old is .Some(w) && w.utilization.is_some() { return percentage(slot, label, w.utilization, when(w.resets_at)) }
+    percentage(slot, label, .None, .None)
+}
+
+pub fn ClaudeUsage.reading(u: ClaudeUsage) -> Reading {
+    let limits: Vec<ClLimit> = if u.limits is .Some(l) { l.clone() } else { [] }
+    let metrics: Vec<usage.Metric> = [window(limits, "session", "session", u.five_hour), window(limits, "weekly_all", "weekly", u.seven_day)]
+    // One per-model weekly limit borrows the unused monthly column. Fable wins when there are several.
+    let scoped = limits.filter { l => l.kind == "weekly_scoped" && l.percent.is_some() && !model_name(l).is_empty() }
+    let chosen = scoped.find({ l => std.text.ascii_lower_str(model_name(l)) == "fable" })
+    if chosen.is_none() { chosen = scoped.get_cloned(0) }
+    if chosen is .Some(l) {
+        let model = model_name(l)
+        metrics.push(percentage("monthly", std.text.ascii_upper_str(model), l.percent, when(l.resets_at), "$model weekly"))
+    }
+    Reading { metrics: .Some(metrics) }
+}
+
+@derive(std.Json) priv struct ClGrant {
+    id: str
+    label: Option<str>
+    resets_total: Option<i64>
+    resets_left: Option<i64>
+    starts_at: Option<str>
+    ends_at: Option<str>
+    paused: Option<bool>
+}
+
+/// One entry per reset. Missing or unconfirmed status is a failure, never "you have none".
+pub fn ClaudeUsage.resets(u: ClaudeUsage, now: i64) -> Resets fails { Fail } {
+    let .Some(block) = u.cedar_ember else { fail .Other("Claude banked resets unavailable: usage response omitted reset status") }
+    let flag: Option<bool> = if block.get_view("eligible") is .Some(e) { e.as_bool() } else { .None }
+    let .Some(eligible) = flag else { fail .Other("Claude reset status could not be read") }
+    let out = Resets { credits: .Some([]) }
+    if !eligible {
+        let reason = text_claim(block, "ineligible_reason")
+        match reason {
+            "tier" | "seat" | "tenure" | "no_grant" | "extra_usage" | "other_experiment" => return out
+            _ => {}
+        }
+        fail .Other("Claude banked resets unavailable: ${if reason.is_empty() { "eligibility was not confirmed" } else { reason }}")
+    }
+    let credits: Vec<usage.ResetCredit> = []
+    if block.get_view("grants") is .Some(grants) {
+        for i in 0..grants.len() {
+            let .Some(raw) = grants.at_view(i) else { continue }
+            // A malformed grant is skipped instead of hiding the others.
+            let g = usage.from_json<ClGrant>(raw.encode()) catch { std.json.Bad { .. } => continue }
+            let left = g.resets_left ?? -1
+            if left < 0 || left > 1_000 || g.id.trim().is_empty() { continue }
+            let total = std.num.min(std.num.max(g.resets_total ?? 0, left), 1_000)
+            let ended = if when(g.ends_at) is .Some(end) { end <= now } else { false }
+            let usable = left > 0 && !(g.paused ?? false) && !ended
+            if usable { out.available_count += left }
+            out.total_earned_count += total
+            let label = text_or(g.label).trim()
+            for n in 0..total {
+                credits.push(usage.ResetCredit {
+                    status: if n >= left { "redeemed" } else if usable { "available" } else if ended { "expired" } else { "paused" }
+                    title: if label.is_empty() { "Limit reset" } else { label.clone() }
+                    granted_at: text_or(g.starts_at).trim()
+                    expires_at: text_or(g.ends_at).trim()
+                })
+            }
+        }
+    }
+    out.credits = .Some(credits)
+    out
+}
+
+@derive(std.Json) priv struct ClAccount { uuid: str = "", email_address: str = "" }
+@derive(std.Json) priv struct ClTokens { access_token: str = "", refresh_token: str = "", expires_in: i64 = 0, account: Option<ClAccount> }
+@derive(std.Json) priv struct ClRefresh { grant_type: str = "refresh_token", refresh_token: str, client_id: str = CLAUDE_CLIENT, scope: str = CLAUDE_SCOPES }
+@derive(std.Json) priv struct ClExchange { grant_type: str = "authorization_code", code: str, state: str, redirect_uri: str = CLAUDE_REDIRECT, client_id: str = CLAUDE_CLIENT, code_verifier: str }
+
+priv fn claude_token_request<T: std.Json>(body: T, operation: str) -> ClTokens needs { http.Client } fails { Fail } {
+    // This endpoint answers Claude Code's own agent with 429s, so it gets the agent of its HTTP client.
+    let req = with_headers(http.ClientRequest.post(CLAUDE_TOKENS).with_json(body), [("Accept", "application/json"), ("User-Agent", "axios/1.9.0")])?
+    let t = decode<ClTokens>(send(req, operation)?, operation)?
+    if t.access_token.trim().is_empty() { fail .Other("$operation response missing access token") }
+    t
+}
+
+priv fn claude_tokens(t: ClTokens, old_refresh: str, now: i64) -> ClaudeTokens {
+    ClaudeTokens {
+        access: t.access_token.clone()
+        refresh: if t.refresh_token.is_empty() { old_refresh.clone() } else { t.refresh_token.clone() }
+        expires_at: now + (if t.expires_in > 0 { t.expires_in } else { 3_600 })
+    }
+}
+
+priv fn claude_refresh(t: ClaudeTokens, now: i64) -> ClaudeTokens needs { http.Client } fails { Fail } {
+    claude_tokens(claude_token_request(ClRefresh { refresh_token: t.refresh.clone() }, "Claude token refresh")?, t.refresh, now)
+}
+
+priv fn claude_get<T: std.Json>(path: str, access: str, operation: str) -> T needs { http.Client } fails { Fail } {
+    let req = with_headers(http.ClientRequest.get("https://api.anthropic.com/api/oauth/$path"), [
+        ("Authorization", "Bearer $access"), ("anthropic-beta", "oauth-2025-04-20"), ("Accept", "application/json"),
+        ("User-Agent", "claude-cli/2.1.319 (external, cli)"),
+    ])?
+    let r = send(req, operation) catch {
+        Fail.Http { status, body, .. } if status == 403 && body.contains("oauth_not_allowed_for_organization") => fail .Other(CLAUDE_UNAVAILABLE)
+        _ => ?
+    }
+    decode<T>(r, operation)?
+}
+
+priv const CLAUDE_USAGE: str = "usage?cedar_ember=1&skip_spend=1"
+
+/// Renewed tokens come back through `tokens` even when the usage read fails, because the old
+/// refresh token no longer works.
+pub fn claude_fetch(mut tokens: ClaudeTokens, now: i64) -> ClaudeUsage needs { http.Client } fails { Fail } {
+    if tokens.access.trim().is_empty() || tokens.refresh.trim().is_empty() { fail .SignIn("missing Claude access/refresh token") }
+    let renewed = false
+    if tokens.expires_at <= now + 60 { tokens = claude_refresh(tokens, now)?; renewed = true }
+    claude_get<ClaudeUsage>(CLAUDE_USAGE, tokens.access, "Claude usage request") catch {
+        // The token was rejected before its recorded expiry. Renew once and retry.
+        Fail.Http { status, .. } if status == 401 && !renewed => {
+            tokens = claude_refresh(tokens, now)?
+            claude_get<ClaudeUsage>(CLAUDE_USAGE, tokens.access, "Claude usage request")?
+        }
+        _ => ?
+    }
+}
+
+@derive(std.Json) priv struct ClWho { uuid: str = "", email: str = "" }
+@derive(std.Json) priv struct ClOrg { organization_type: Option<str>, rate_limit_tier: Option<str> }
+@derive(std.Json) pub struct ClaudeProfile { priv account: Option<ClWho>, priv organization: Option<ClOrg> }
+
+pub fn claude_profile(access: str) -> ClaudeProfile needs { http.Client } fails { Fail } {
+    claude_get<ClaudeProfile>("profile", access, "Claude profile request")?
+}
+
+pub fn ClaudeProfile.plan(p: ClaudeProfile) -> str {
+    let .Some(o) = p.organization else { return "" }
+    let tier = std.text.ascii_lower_str(text_or(o.rate_limit_tier))
+    if tier.contains("max_20x") { return "Max 20x" }
+    if tier.contains("max_5x") { return "Max 5x" }
+    match text_or(o.organization_type) {
+        "claude_max" => "Max"
+        "claude_pro" => "Pro"
+        "claude_team" => "Team"
+        "claude_enterprise" => "Enterprise"
+        _ => ""
+    }
+}
+
+/// `text` before and after the first `mark`.
+priv fn cut(text: str, mark: str) -> (str, str) {
+    let at = text.find(mark) ?? return (text.clone(), "")
+    (text[0..at].clone(), text[at + mark.len()..text.len()].clone())
+}
+
+/// A browser sign-in. `session` holds the state and the PKCE verifier.
+@derive(Eq)
+pub struct ClaudeLogin { pub session: str, pub url: str }
+
+pub fn claude_begin() -> ClaudeLogin needs { std.sys.Random } fails { Fail } {
+    let verifier = base64url(random_bytes(32)?)
+    let state = base64url(random_bytes(32)?)
+    let url = "https://claude.com/cai/oauth/authorize?"
+    for (k, v) in [
+        ("client_id", CLAUDE_CLIENT), ("code", "true"), ("code_challenge", base64url(std.crypto.sha256(verifier))), ("code_challenge_method", "S256"),
+        ("redirect_uri", CLAUDE_REDIRECT), ("response_type", "code"), ("scope", CLAUDE_SCOPES), ("state", state.clone()),
+    ] { push_pair(mut url, k, v) }
+    ClaudeLogin { session: "$state.$verifier", url }
+}
+
+@derive(Eq)
+pub struct ClaudeAccount { pub tokens: ClaudeTokens, pub email: str, pub uuid: str, pub plan: str }
+
+/// Finishes a sign-in with the `code#state` text the user pasted.
+pub fn claude_complete(session: str, pasted: str, now: i64) -> ClaudeAccount needs { http.Client } fails { Fail } {
+    let parts = cut(session.trim(), ".")
+    if parts.0.is_empty() || parts.1.is_empty() { fail .Other("invalid Claude session_id") }
+    let given = cut(pasted.trim(), "#")
+    let code = given.0.trim()
+    if code.is_empty() { fail .Other("authorization code cannot be empty") }
+    if pasted.contains("#") && given.1.trim() != parts.0 { fail .Other("authorization code does not belong to this login; start again") }
+    let t = claude_token_request(ClExchange { code, state: parts.0.clone(), code_verifier: parts.1.clone() }, "Claude token exchange")?
+    if t.refresh_token.trim().is_empty() { fail .Other("Claude token exchange response missing refresh token") }
+    let out = ClaudeAccount { tokens: claude_tokens(t, "", now), email: "", uuid: "", plan: "" }
+    if t.account is .Some(who) { out.email = who.email_address.clone(); out.uuid = who.uuid.clone() }
+    // The profile only adds the plan, so signing in works without it.
+    let profile: Option<ClaudeProfile> = try { .Some(claude_profile(out.tokens.access)?) } catch { Fail.Http { .. } | Fail.SignIn(_) | Fail.Other(_) => .None }
+    if profile is .Some(p) {
+        out.plan = p.plan()
+        if p.account is .Some(a) {
+            if out.email.is_empty() { out.email = a.email.clone() }
+            if out.uuid.is_empty() { out.uuid = a.uuid.clone() }
+        }
+    }
+    out
+}

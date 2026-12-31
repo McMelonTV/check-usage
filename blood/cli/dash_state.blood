@@ -1,0 +1,400 @@
+/// What the terminal dashboard knows, and how keys, clicks and results change it.
+/// Nothing here touches the network or the terminal.
+namespace check_usage
+
+@derive(Copy, Eq, Show)
+pub enum Tab { Usage, Resets, Settings }
+
+pub const TABS: [Tab; 3] = [Tab.Usage, Tab.Resets, Tab.Settings]
+
+pub fn Tab.at(t: Tab) -> u64 { match t { .Usage => 0, .Resets => 1, .Settings => 2 } }
+pub fn Tab.title(t: Tab) -> str { match t { .Usage => "Usage", .Resets => "Resets", .Settings => "Settings" } }
+
+/// Work for the background tasks.
+@derive(Eq)
+pub enum Job {
+    /// `force` asks every provider now. `version` tells a late result from the current one.
+    Refresh { force: bool, version: u64 }
+    Resets(str)
+    Rename { account: str, name: str }
+    Remove { account: str, name: str }
+    Save(usage.Settings)
+}
+
+@derive(Eq)
+pub enum Msg {
+    /// Milliseconds since 1970.
+    Tick(i64)
+    Loaded { results: Vec<usage.UsageResult>, at: i64, notice: str = "", version: u64 = 0 }
+    LoadFailed { message: str, version: u64 = 0 }
+    GotResets { account: str, credits: usage.ResetCredits }
+    ResetsFailed { account: str, message: str }
+    Changed(str)
+    ChangeFailed(str)
+    Saved
+    Open(Tab)
+    Pick(u64)
+    PickCredit(u64)
+    Change { item: u64, by: i64 }
+    CloseHelp
+    /// A click on the empty account list.
+    AskAdd
+}
+
+/// What to do after an input.
+@derive(Eq)
+pub enum Step { Nothing, Draw, Quit, Do(Job) }
+
+pub struct Dash {
+    pub rows: Vec<usage.Row> = []
+    pub settings: usage.Settings = usage.Settings {}
+    pub tab: Tab = .Usage
+    /// Selected account, reset account and setting.
+    pub cursors: [u64; 3] = [0, 0, 0]
+    pub loading: bool = false
+    /// Whether the refresh that is running was asked for with r.
+    pub forcing: bool = false
+    pub version: u64 = 0
+    pub loaded: bool = false
+    pub help: bool = false
+    pub on_tabs: bool = false
+    pub clock_ms: i64 = 0
+    pub updated_at: i64 = 0
+    pub tried_at: i64 = 0
+    pub error: str = ""
+    pub notice: str = ""
+    pub armed: str = ""
+    pub editing: bool = false
+    pub editor: tui.TextInputState = tui.TextInputState.single_line()
+    pub resets: Map<str, usage.ResetCredits> = Map.new<str, usage.ResetCredits>()
+    pub resets_loading: str = ""
+    pub resets_error: str = ""
+    /// Set while a full refresh also has to read the shown account's banked resets again.
+    pub reload_resets: bool = false
+    /// The banked reset that a second Enter would claim.
+    pub claim: str = ""
+    /// What was clicked last, and when, to notice double-clicks.
+    pub clicked: str = ""
+    pub clicked_ms: i64 = 0
+    pub on_credits: bool = false
+    pub credit: u64 = 0
+    /// Size of the terminal, as last drawn.
+    pub cols: u64 = 124
+    pub lines: u64 = 40
+    /// First visible block of the tiles or cards.
+    pub scroll: u64 = 0
+    /// Time zone names by offset, read once.
+    pub zones: Map<i64, str> = Map.new<i64, str>()
+}
+
+pub fn Dash.now(s: Dash) -> i64 { s.clock_ms / 1000 }
+pub fn Dash.cursor(s: Dash) -> u64 { s.cursors[s.tab.at()] }
+
+/// Accounts whose provider has banked resets.
+pub fn Dash.reset_rows(s: Dash) -> Vec<usage.Row> { s.rows.filter { r => r.supports_resets } }
+
+pub fn Dash.reset_row(s: Dash) -> Option<usage.Row> { s.reset_rows().get_cloned(s.cursors[1]) }
+pub fn Dash.picked(s: Dash) -> Option<usage.Row> { s.rows.get_cloned(s.cursors[0]) }
+
+pub fn Dash.credits(s: Dash) -> Option<usage.ResetCredits> {
+    // Asked for again: the old ones are hidden until the new ones are here.
+    if s.reload_resets { return .None }
+    let .Some(r) = s.reset_row() else { return .None }
+    s.resets.get_cloned(r.id)
+}
+
+pub fn Dash.busy(s: Dash) -> bool { s.loading || !s.resets_loading.is_empty() }
+
+priv fn Dash.count(s: Dash) -> u64 {
+    match s.tab {
+        .Usage => s.rows.len()
+        .Resets => s.reset_rows().len()
+        .Settings => usage.SETTING_COUNT
+    }
+}
+
+priv fn Dash.clear_notes(mut s: Dash) { s.notice = ""; s.armed = ""; s.claim = "" }
+
+/// Notes a click. Returns whether it is the second one on `target` within half a second.
+priv fn Dash.twice(mut s: Dash, target: str) -> bool {
+    let again = s.clicked == target && s.clock_ms - s.clicked_ms <= 500
+    s.clicked = target.clone()
+    s.clicked_ms = s.clock_ms
+    again
+}
+
+const ASK_ADD: str = "Add accounts on the server with check-usage server accounts; refresh to sync."
+const ASK_LOGIN: str = "Sign in again using the provider CLI or check-usage server accounts reauth on the server."
+
+/// Claiming a banked reset takes two steps, and the last one is not connected yet, as in the Go version.
+priv fn Dash.claim_reset(mut s: Dash) {
+    let .Some(c) = s.credits() else { return }
+    let .Some(x) = c.credits.get_cloned(s.credit) else { return }
+    if !providers.is_available(x) { s.notice = "Only available banked resets can be consumed"; return }
+    let key = "${s.credit} ${x.title} ${x.expires_at}"
+    if s.claim != key { s.claim = key; s.notice = "Press Enter again to confirm claim"; return }
+    s.claim = ""
+    s.notice = "Confirmed — reset claiming is not connected yet"
+}
+
+pub fn Dash.refresh(mut s: Dash) -> Step {
+    if s.loading { return .Nothing }
+    s.loading = true
+    s.error = ""
+    s.clear_notes()
+    s.tried_at = s.now()
+    .Do(.Refresh { force: false, version: s.version })
+}
+
+/// The refresh a person asked for. It replaces an automatic one that is still running, whose late
+/// result is dropped by its version.
+pub fn Dash.force_refresh(mut s: Dash) -> Step {
+    if s.forcing { return .Nothing }
+    if s.tab == .Resets && s.reset_row() is .Some(r) { s.resets_error = ""; s.resets_loading = r.id; s.reload_resets = true }
+    s.loading = true
+    s.forcing = true
+    s.error = ""
+    s.clear_notes()
+    s.version += 1
+    s.tried_at = s.now()
+    .Do(.Refresh { force: true, version: s.version })
+}
+
+/// Reads the chosen account's banked resets. The last known ones stay on screen meanwhile.
+priv fn Dash.load_resets(mut s: Dash) -> Step {
+    s.credit = 0
+    s.reload_resets = false
+    s.resets_error = ""
+    let .Some(r) = s.reset_row() else { return .Draw }
+    s.resets_loading = r.id.clone()
+    .Do(.Resets(r.id))
+}
+
+pub fn Dash.open(mut s: Dash, tab: Tab) -> Step {
+    s.tab = tab
+    s.on_credits = false
+    s.clear_notes()
+    if tab == .Resets { s.load_resets() } else { .Draw }
+}
+
+pub fn moved(at: u64, count: u64, key: str) -> u64 {
+    let last = if count == 0 { 0u64 } else { count - 1 }
+    match key {
+        "up" | "k" => if at == 0 { 0 } else { at - 1 }
+        "down" | "j" => std.num.min(last, at + 1)
+        "home" | "g" => 0
+        "end" | "G" => last
+        _ => at
+    }
+}
+
+priv fn Dash.change(mut s: Dash, item: u64, by: i64) -> Step {
+    s.settings.change(item, by)
+    if item == 7 { s.tried_at = s.now() }
+    .Do(.Save(s.settings.clone()))
+}
+
+/// Takes one background result, click or clock tick.
+pub fn Dash.apply(mut s: Dash, move msg: Msg) -> Step {
+    match move msg {
+        .Tick(ms) => {
+            let same_minute = ms / 60_000 == s.clock_ms / 60_000
+            s.clock_ms = ms
+            let every = s.settings.auto_refresh_seconds
+            if every > 0 && !s.loading && !s.editing && s.now() - s.tried_at >= every { return s.refresh() }
+            // Countdowns change once a minute, the spinner on every tick.
+            if s.busy() || !same_minute { .Draw } else { .Nothing }
+        }
+        .Loaded { results, at, notice, version } => {
+            if version != s.version { return .Nothing }
+            s.forcing = false
+            s.tried_at = s.now()
+            // New rows could move the account being renamed, so they wait for the next refresh.
+            if s.editing { s.loading = false; return .Draw }
+            if !notice.is_empty() { s.notice = notice }
+            let id = if s.picked() is .Some(r) { r.id } else { "" }
+            let reset_id = if s.reset_row() is .Some(r) { r.id } else { "" }
+            s.rows = usage.rows_from(results, at * 1000)
+            s.loading = false
+            s.loaded = true
+            s.error = ""
+            s.updated_at = at
+            // Keep the same account selected when the order changes.
+            s.cursors[0] = place(s.rows, id, s.cursors[0])
+            s.cursors[1] = place(s.reset_rows(), reset_id, s.cursors[1])
+            // Only the resets on screen stay; others are read again when they are opened.
+            let shown = s.credits()
+            let shown_id = if s.reset_row() is .Some(r) { r.id } else { "" }
+            s.resets = Map.new<str, usage.ResetCredits>()
+            if shown is .Some(c) { let _ = s.resets.insert(shown_id, c.clone()) }
+            if s.tab == .Resets && s.reload_resets { s.load_resets() } else { .Draw }
+        }
+        .LoadFailed { message, version } => {
+            if version != s.version { return .Nothing }
+            s.loading = false
+            s.forcing = false
+            s.tried_at = s.now()
+            if s.editing { return .Draw }
+            s.error = message
+            if s.reload_resets { s.reload_resets = false; s.resets_loading = "" }
+            .Draw
+        }
+        .GotResets { account, credits } => {
+            if s.resets_loading == account { s.resets_loading = ""; s.credit = 0 }
+            credits.credits.sort_by { a, b => (providers.unix(a.expires_at) ?? std.i64.MAX).cmp(providers.unix(b.expires_at) ?? std.i64.MAX) }
+            let count = credits.credits.len()
+            let _ = s.resets.insert(account, credits)
+            if s.credit >= count { s.credit = 0 }
+            .Draw
+        }
+        .ResetsFailed { account, message } => {
+            if s.resets_loading == account { s.resets_loading = ""; s.resets_error = message }
+            .Draw
+        }
+        .Changed(note) => { s.loading = false; s.armed = ""; let step = s.refresh(); s.notice = note; step }
+        .ChangeFailed(message) => { s.notice = "Couldn’t save: $message"; .Draw }
+        .Saved => .Nothing
+        .Open(tab) => { s.on_tabs = false; s.open(tab) }
+        .Pick(i) => {
+            s.on_tabs = false
+            s.cursors[s.tab.at()] = i
+            if s.tab == .Usage && s.twice("account $i") { s.notice = ASK_LOGIN; return .Draw }
+            if s.tab == .Resets { s.on_credits = false; s.load_resets() } else { .Draw }
+        }
+        .PickCredit(i) => {
+            s.on_tabs = false
+            s.on_credits = true
+            s.credit = i
+            if s.twice("reset $i") { s.claim_reset() } else { s.clear_notes() }
+            .Draw
+        }
+        .CloseHelp => { s.help = false; .Draw }
+        .AskAdd => { s.notice = ASK_ADD; .Draw }
+        .Change { item, by } => { s.on_tabs = false; s.cursors[2] = item; s.change(item, by) }
+    }
+}
+
+priv fn place(rows: Vec<usage.Row>, id: str, old: u64) -> u64 {
+    for i in 0..rows.len() { if rows[i].id == id { return i } }
+    if rows.is_empty() { 0 } else { std.num.min(old, rows.len() - 1) }
+}
+
+/// The name of a key press, or nothing for events the dashboard ignores.
+pub fn key_name(ev: terminal.Event) -> str {
+    let .Key { code, mods, kind, .. } = ev else { return "" }
+    if kind == terminal.KEY_RELEASE { return "" }
+    if (mods & terminal.MOD_CTRL) != 0 { return if code == 'c' { "ctrl+c" } else { "" } }
+    if (mods & terminal.MOD_ALT) != 0 { return "" }
+    if code == terminal.KEY_UP { return "up" }
+    if code == terminal.KEY_DOWN { return "down" }
+    if code == terminal.KEY_LEFT { return "left" }
+    if code == terminal.KEY_RIGHT { return "right" }
+    if code == terminal.KEY_HOME { return "home" }
+    if code == terminal.KEY_END { return "end" }
+    if code == terminal.KEY_ENTER { return "enter" }
+    if code == terminal.KEY_ESCAPE { return "esc" }
+    if code == terminal.KEY_TAB { return "tab" }
+    if code == ' ' { return "space" }
+    if code > 32 && code < 127 { return std.text.from_utf8_lossy([code.to_u8()]) }
+    ""
+}
+
+/// Handles keys that no widget took.
+pub fn Dash.press(mut s: Dash, key: str) -> Step {
+    if key.is_empty() { return .Nothing }
+    if key == "ctrl+c" || key == "q" { return .Quit }
+    if key == "?" { s.help = !s.help; return .Draw }
+    if key == "esc" {
+        if s.tab == .Resets && s.on_credits { s.on_credits = false } else { s.help = false }
+        s.clear_notes()
+        return .Draw
+    }
+    if s.help { return .Nothing }
+    if key == "tab" { s.on_tabs = !s.on_tabs; return .Draw }
+    if key == "r" { return s.force_refresh() }
+    if s.on_tabs {
+        match key {
+            "left" => return s.open(TABS[(s.tab.at() + 2) % 3])
+            "right" => return s.open(TABS[(s.tab.at() + 1) % 3])
+            "up" | "k" | "down" | "j" => s.on_tabs = false
+            _ => return .Nothing
+        }
+    }
+    match s.tab {
+        .Usage => s.press_usage(key)
+        .Resets => s.press_resets(key)
+        .Settings => s.press_settings(key)
+    }
+}
+
+/// The mouse wheel moves through the open tab, wherever the keyboard focus is.
+pub fn Dash.wheel(mut s: Dash, key: str) -> Step {
+    if s.help || key.is_empty() { return .Nothing }
+    match s.tab {
+        .Usage => s.press_usage(key)
+        .Resets => s.press_resets(key)
+        .Settings => s.press_settings(key)
+    }
+}
+
+priv fn Dash.press_usage(mut s: Dash, key: str) -> Step {
+    if key == "v" && s.settings.next_layout() { s.scroll = 0; s.clear_notes(); return .Do(.Save(s.settings.clone())) }
+    // Accounts are selected and managed in the list only.
+    if s.grid() is .Some(g) { s.scroll = moved(g.scroll, g.last + 1, key); return .Draw }
+    let to = moved(s.cursors[0], s.rows.len(), key)
+    if to != s.cursors[0] { s.cursors[0] = to; s.clear_notes(); return .Draw }
+    if key == "a" { s.notice = ASK_ADD; return .Draw }
+    let .Some(row) = s.picked() else { return .Draw }
+    match key {
+        "x" => s.notice = ASK_LOGIN
+        "e" => { s.clear_notes(); s.editing = true; s.editor = tui.TextInputState.single_line().with_text(row.name) }
+        "d" => {
+            if s.armed == row.id { s.armed = ""; return .Do(.Remove { account: row.id, name: row.name }) }
+            s.notice = "Press d again to remove ${row.name}"
+            s.armed = row.id
+        }
+        _ => ()
+    }
+    .Draw
+}
+
+priv fn Dash.press_resets(mut s: Dash, key: str) -> Step {
+    if s.on_credits {
+        let count = if s.credits() is .Some(c) { c.credits.len() } else { 0u64 }
+        let to = moved(s.credit, count, key)
+        if to != s.credit { s.credit = to; s.clear_notes() }
+        if key == "left" { s.on_credits = false; s.clear_notes() } else if key == "enter" { s.claim_reset() }
+        return .Draw
+    }
+    let to = moved(s.cursors[1], s.reset_rows().len(), key)
+    if to != s.cursors[1] { s.cursors[1] = to; s.credit = 0; s.resets_error = ""; s.resets_loading = ""; s.clear_notes() }
+    if (key == "enter" || key == "right") && s.reset_row().is_some() { s.on_credits = true; s.clear_notes(); return s.load_resets() }
+    .Draw
+}
+
+priv fn Dash.press_settings(mut s: Dash, key: str) -> Step {
+    match key {
+        "left" | "[" => s.change(s.cursors[2], -1)
+        "right" | "]" | "enter" | "space" => s.change(s.cursors[2], 1)
+        _ => { s.cursors[2] = moved(s.cursors[2], usage.SETTING_COUNT, key); .Draw }
+    }
+}
+
+/// Handles input while an account is being renamed.
+pub fn Dash.edit(mut s: Dash, ev: terminal.Event, pasted: str) -> Step {
+    if ev is .Paste { .. } { let _ = s.editor.paste(pasted); return .Draw }
+    if key_name(ev) == "ctrl+c" { return .Quit }
+    let .Key { code, mods, kind, .. } = ev else { return .Nothing }
+    match s.editor.handle_key(tui.KeyEvent { code, mods, kind }) {
+        .Cancel => { s.editing = false; s.clear_notes(); .Draw }
+        .Submit => {
+            let name = s.editor.text().trim()
+            if name.is_empty() { s.notice = "Account name cannot be empty"; return .Draw }
+            s.editing = false
+            s.clear_notes()
+            let .Some(row) = s.picked() else { return .Draw }
+            .Do(.Rename { account: row.id, name })
+        }
+        _ => .Draw
+    }
+}

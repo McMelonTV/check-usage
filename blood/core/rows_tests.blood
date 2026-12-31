@@ -1,0 +1,56 @@
+namespace usage
+
+priv fn result(id: str, name: str, provider: str, move metrics: Vec<Metric> = []) -> UsageResult {
+    UsageResult { account: Account { id: id.clone(), name: name.clone(), provider: provider.clone() }, metrics: move metrics }
+}
+priv fn used(slot: str, value: f64, scope: str = "") -> Metric {
+    Metric { kind: "percentage", slot: slot.clone(), label: slot.clone(), used_percent: .Some(value), scope: scope.clone() }
+}
+
+test "rows group by provider and then account name" {
+    let rows = rows_from([
+        result("1", "Claude B", "claude"), result("2", "Codex Team", "codex"), result("3", "Claude A", "claude"),
+        result("4", "Antigravity", "antigravity"), result("5", "Codex Plus", "codex"), result("6", "Vercel", "vercel"),
+    ], 0)
+    let want = ["Antigravity", "Claude A", "Claude B", "Codex Plus", "Codex Team", "Vercel"]
+    for i in 0..want.len() { assert rows[i].name == want[i] }
+}
+
+test "a used-up weekly window blocks the session but not a scoped limit's peers" {
+    let shared = row_from(result("1", "C", "claude", [used("session", 5.0), used("weekly", 100.0)]), 0)
+    assert is_blocked(shared, shared.metrics[0])
+    assert !is_blocked(shared, shared.metrics[1])
+    let scoped = row_from(result("1", "C", "claude", [used("session", 5.0), used("weekly", 10.0), used("monthly", 100.0, "Fable")]), 0)
+    assert !is_blocked(scoped, scoped.metrics[0])
+}
+
+test "model families become child rows" {
+    let row = row_from(result("1", "A", "antigravity", [
+        used("session", 1.0, "Gemini"), used("weekly", 2.0, "Gemini"), used("session", 3.0, "Claude/GPT"), used("weekly", 100.0, "Claude/GPT"),
+    ]), 0)
+    let parts = metric_rows(row)
+    assert has_groups(row) && parts.len() == 2 && parts[1][0].scope == "Claude/GPT"
+    assert !is_blocked(row, row.metrics[0])
+    assert is_blocked(row, row.metrics[2])
+}
+
+test "an error or an old reading is stale" {
+    let r = result("1", "C", "codex")
+    r.fetched_at_epoch_millis = .Some(1)
+    assert !row_from(r, STALE_AFTER_MS).stale
+    assert row_from(r, STALE_AFTER_MS + 2).stale
+    r.error = "down"
+    assert row_from(r, 1).unavailable
+}
+
+test "countdowns drop empty parts" {
+    assert countdown(30, 0) == "now" && countdown(54 * 60, 0) == "54m"
+    assert countdown(4 * 3600 + 52 * 60, 0) == "4h52m" && countdown(3600, 0) == "1h"
+    assert countdown(6 * 86400 + 7 * 3600, 0) == "6d7h" && countdown(86400 + 59, 0) == "1d"
+}
+
+test "server JSON decodes with missing and unknown fields" {
+    let r = std.json.decode<UsageResult>(r#"{"account":{"id":"1","name":"C","provider":"claude","auth_type":"oauth"},"future":1,"cached":true,"metrics":[{"kind":"percentage","slot":"weekly","label":"WEEKLY","used_percent":12.5,"reset_at":1700000000}],"snapshot":{"windows":[],"fetched_at_epoch_millis":5,"credits":{"available_count":2}}}"#)?
+    let row = row_from(r, 0)
+    assert row.resets == .Some(2) && row.metrics[0].used_percent == .Some(12.5) && row.plan == "-"
+}

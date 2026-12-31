@@ -1,0 +1,219 @@
+/// The JSON-RPC interface, shared by the HTTP server and `server api`.
+namespace server
+
+pub const PROTOCOL: str = "2.0"
+
+/// One request. `id` and `params` stay as raw JSON; an empty `id` means a notification.
+pub struct Rpc { pub version: str = "", pub id: str = "", pub method: str = "", pub params: str = "" }
+
+/// Sign-ins that keep a secret in this process until the browser part is done.
+pub service Logins {
+    fn put(login: providers.CursorLogin);
+    fn get(id: str) -> Option<providers.CursorLogin>;
+    fn drop(id: str);
+}
+
+pub layer Logins.Memory: Logins {
+    let open: std.sync.Shared<std.sync.Mutex<Vec<providers.CursorLogin>>> = std.sync.Shared.new_mutex<Vec<providers.CursorLogin>>([])
+    fn put(login: providers.CursorLogin) { std.sync.Shared.with_mutex(open, { mut all => all.push(login.clone()) }) }
+    fn get(id: str) -> Option<providers.CursorLogin> { std.sync.Shared.with_mutex(open, { all => all.find({ l => l.id == id }) }) }
+    fn drop(id: str) { std.sync.Shared.with_mutex(open, { mut all => all = all.filter { l => l.id != id } }) }
+}
+
+@derive(Eq, Show)
+pub enum RpcFail { Params(str), App(str), Unknown }
+
+@derive(std.Json) priv struct Loose { jsonrpc: str = "", method: str = "", @std.Json(raw) id: str = "", @std.Json(raw) params: str = "" }
+@derive(std.Json) @std.Json(deny_unknown_fields: true) priv struct Exact { jsonrpc: str = "", method: str = "", @std.Json(raw) id: str = "", @std.Json(raw) params: str = "" }
+
+/// Reads a request. `strict` refuses fields that are not part of the protocol.
+pub fn parse_rpc(bytes: [u8], strict: bool) -> Rpc fails { std.json.Bad } {
+    if strict {
+        let r = usage.from_json<Exact>(std.text.from_utf8_lossy(bytes))?
+        return Rpc { version: r.jsonrpc, id: r.id, method: r.method, params: r.params }
+    }
+    let r = usage.from_json<Loose>(std.text.from_utf8_lossy(bytes))?
+    Rpc { version: r.jsonrpc, id: r.id, method: r.method, params: r.params }
+}
+
+@derive(std.Json) @std.Json(deny_unknown_fields: true) priv struct ByAccount { account: str = "" }
+@derive(std.Json) @std.Json(deny_unknown_fields: true) priv struct Rename { account: str = "", new_name: str = "" }
+@derive(std.Json) @std.Json(deny_unknown_fields: true) priv struct Read { account: str = "", refresh: Option<bool> = .None }
+@derive(std.Json) @std.Json(deny_unknown_fields: true) priv struct ReadUsage { account: str = "", refresh: Option<bool> = .None, force: bool = false }
+@derive(std.Json) @std.Json(deny_unknown_fields: true) priv struct ByProvider { provider: str = "" }
+@derive(std.Json) @std.Json(deny_unknown_fields: true) priv struct DevicePoll { provider: str = "", session_id: str = "", user_code: str = "", name: str = "" }
+@derive(std.Json) @std.Json(deny_unknown_fields: true) priv struct CodeDone { provider: str = "", session_id: str = "", code: str = "", name: str = "" }
+@derive(std.Json) @std.Json(deny_unknown_fields: true) priv struct BrowserPoll { provider: str = "", session_id: str = "", name: str = "", account: str = "" }
+@derive(std.Json) @std.Json(deny_unknown_fields: true) priv struct SaveKey { account: str = "", provider: str = "", name: str = "", api_key: str = "" }
+@derive(std.Json) priv struct DeviceStart { provider: str, session_id: str, user_code: str, verification_url: str, poll_interval_seconds: i64 }
+@derive(std.Json) priv struct CodeStart { provider: str, session_id: str, verification_url: str }
+@derive(std.Json) priv struct BrowserStart { provider: str, session_id: str, verification_url: str, poll_interval_seconds: i64 }
+@derive(std.Json) priv struct Method { name: str, description: str, params: str }
+@derive(std.Json) priv struct Discover { protocol_version: str, framing: str, methods: Vec<Method> }
+
+priv fn args<T: std.Json>(raw: str) -> T fails { RpcFail } {
+    let text = if raw.trim().is_empty() || raw.trim() == "null" { "{}" } else { raw.clone() }
+    usage.from_json<T>(text) catch { b => fail .Params(bad_params(b)) }
+}
+
+priv fn bad_params(b: std.json.Bad) -> str {
+    let text = b.format()
+    if b.expected == "a known field" && b.field is .Some(name) { "json: unknown field ${usage.quoted(name)}" } else { text }
+}
+
+/// Refuses parameters for a method that has none.
+priv fn nothing(raw: str) fails { RpcFail } {
+    let v = std.json.Value.parse(if raw.trim().is_empty() || raw.trim() == "null" { "{}" } else { raw }) catch { b => fail .Params(b.format()) }
+    if !v.is_object() { fail .Params("method params must be an object") }
+    if v.len() > 0 { fail .Params("method does not accept params") }
+}
+
+priv fn required(name: str, value: str) fails { RpcFail } { if value.trim().is_empty() { fail .Params("$name is required") } }
+
+/// Settings from a request. A name this version does not know is refused; in the saved file it is ignored.
+priv fn strict_settings(raw: str) -> usage.Settings fails { RpcFail } {
+    let known = std.json.Value.parse(std.json.encode(usage.Settings {})) ?? .Null
+    if (try std.json.Value.parse(raw)) is .Ok(.Object { keys, .. }) {
+        for i in 0..keys.len() { let k = keys[i].clone(); if known.get_view(k).is_none() { fail .Params("json: unknown field ${usage.quoted(k)}") } }
+    }
+    args<usage.Settings>(raw)?
+}
+
+priv fn done<T: std.Json>(move r: Result<T, usage.Refused>) -> str fails { RpcFail } {
+    match move r {
+        .Ok(v) => std.json.encode(v)
+        .Err(e) => fail .App(e.message)
+    }
+}
+
+priv fn asked<T>(move r: Result<T, providers.Fail>) -> T fails { RpcFail } {
+    match move r {
+        .Ok(v) => v
+        .Err(f) => fail .App(f.message())
+    }
+}
+
+priv fn only(given: str, provider: str, what: str) fails { RpcFail } {
+    if given != provider { fail .App("provider ${usage.quoted(given)} does not support $what") }
+}
+
+priv fn m(name: str, description: str, params: str) -> Method { Method { name: name.clone(), description: description.clone(), params: params.clone() } }
+
+priv fn discover() -> str {
+    std.json.encode(Discover { protocol_version: PROTOCOL, framing: "newline-delimited JSON-RPC 2.0", methods: [
+        m("rpc.discover", "Describe the protocol and available methods.", "{}"),
+        m("accounts.list", "List accounts without credentials.", "{}"),
+        m("accounts.rename", "Rename an account.", r#"{"account":"id|name|email","new_name":"name"}"#),
+        m("accounts.remove", "Remove an account and its cache.", r#"{"account":"id|name|email"}"#),
+        m("accounts.api_key.save", "Create or update an API-key account.", r#"{"account":"optional id|name","provider":"opencode-go|deepseek|fireworks|vercel|cursor","api_key":"...","name":"optional"}"#),
+        m("auth.device.begin", "Begin device authorization for a provider.", r#"{"provider":"codex"}"#),
+        m("auth.device.poll", "Poll and persist a device authorization.", r#"{"provider":"codex","session_id":"...","user_code":"...","name":"optional"}"#),
+        m("auth.oauth.begin", "Begin browser login for a provider that uses a pasted code.", r#"{"provider":"claude"}"#),
+        m("auth.oauth.complete", "Exchange the pasted code and persist the account.", r#"{"provider":"claude","session_id":"...","code":"...","name":"optional"}"#),
+        m("auth.browser.begin", "Begin Cursor browser authorization.", r#"{"provider":"cursor"}"#),
+        m("auth.browser.poll", "Poll and persist browser authorization.", r#"{"provider":"cursor","session_id":"...","name":"optional","account":"optional id|name"}"#),
+        m("usage.get", "Get usage for one or all accounts; refresh defaults to true. force refreshes now instead of waiting for the minimum interval, within a small allowance and not during a provider's rate limit.", r#"{"account":"optional","refresh":true,"force":false}"#),
+        m("resets.get", "Get banked resets for one Codex or Claude account; refresh defaults to true. Claude banked resets come with its rate-limited usage, so a refresh within its throttle returns cached resets.", r#"{"account":"...","refresh":true}"#),
+        m("settings.get", "Get application settings.", "{}"),
+        m("settings.set", "Replace application settings; invalid values are normalized.", "Settings object"),
+    ] })
+}
+
+/// Runs one method and returns its result as JSON.
+pub fn run_method(v: Vault, method: str, params: str) -> str
+    needs { http.Client, Logins, Native, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { RpcFail } {
+    match method {
+        "rpc.discover" => { nothing(params)?; discover() }
+        "settings.get" => { nothing(params)?; std.json.encode(usage.load_settings(usage.local_settings_path(v.accounts_file))) }
+        "settings.set" => {
+            let next = strict_settings(params)?.fixed()
+            usage.save_private(usage.local_settings_path(v.accounts_file), usage.pretty(next)) catch { std.sys.IoError { path, .. } => fail .App("could not write $path") }
+            std.json.encode(next)
+        }
+        "accounts.list" => { nothing(params)?; done(try v.list())? }
+        "accounts.rename" => {
+            let p = args<Rename>(params)?
+            required("account", p.account)?
+            required("new_name", p.new_name)?
+            done(try v.rename(p.account, p.new_name))?
+        }
+        "accounts.remove" => {
+            let p = args<ByAccount>(params)?
+            required("account", p.account)?
+            done(try v.remove(p.account))?
+        }
+        "accounts.api_key.save" => {
+            let p = args<SaveKey>(params)?
+            required("provider", p.provider)?
+            required("api_key", p.api_key)?
+            done(try v.save_key(p.account, p.provider, p.api_key, p.name))?
+        }
+        "usage.get" => {
+            let p = args<ReadUsage>(params)?
+            done(try v.read(p.account, if p.force { .Now } else if p.refresh ?? true { .Due } else { .Cached }))?
+        }
+        "resets.get" => {
+            let p = args<Read>(params)?
+            required("account", p.account)?
+            done(try v.resets(p.account, p.refresh ?? true))?
+        }
+        "auth.device.begin" => {
+            let p = args<ByProvider>(params)?
+            required("provider", p.provider)?
+            only(p.provider, "codex", "device authentication")?
+            let d = asked(try providers.codex_begin())?
+            std.json.encode(DeviceStart { provider: "codex", session_id: d.device_auth_id, user_code: d.user_code, verification_url: providers.CODEX_VERIFY_URL, poll_interval_seconds: std.num.max(std.num.parse_i64(d.interval.trim()) ?? 5, 1) })
+        }
+        "auth.device.poll" => {
+            let p = args<DevicePoll>(params)?
+            required("session_id", p.session_id)?
+            required("user_code", p.user_code)?
+            only(p.provider, "codex", "device authentication")?
+            done(try v.poll_codex(p.session_id, p.user_code, p.name))?
+        }
+        "auth.oauth.begin" => {
+            let p = args<ByProvider>(params)?
+            required("provider", p.provider)?
+            only(p.provider, "claude", "browser code authentication")?
+            let l = asked(try providers.claude_begin())?
+            std.json.encode(CodeStart { provider: "claude", session_id: l.session, verification_url: l.url })
+        }
+        "auth.oauth.complete" => {
+            let p = args<CodeDone>(params)?
+            required("provider", p.provider)?
+            required("session_id", p.session_id)?
+            required("code", p.code)?
+            only(p.provider, "claude", "browser code authentication")?
+            done(try v.finish_claude(p.session_id, p.code, p.name))?
+        }
+        "auth.browser.begin" => {
+            let p = args<ByProvider>(params)?
+            required("provider", p.provider)?
+            only(p.provider, "cursor", "browser authentication")?
+            let l = asked(try providers.cursor_begin(now_seconds()))?
+            Logins.put(l)
+            std.json.encode(BrowserStart { provider: "cursor", session_id: l.id, verification_url: l.url, poll_interval_seconds: providers.CURSOR_POLL_SECONDS })
+        }
+        "auth.browser.poll" => {
+            let p = args<BrowserPoll>(params)?
+            required("provider", p.provider)?
+            required("session_id", p.session_id)?
+            only(p.provider, "cursor", "browser authentication")?
+            let .Some(l) = Logins.get(p.session_id) else { fail .App("unknown browser login; begin login on this service instance") }
+            if now_seconds() >= l.expires_at { Logins.drop(l.id); fail .App("Cursor browser login expired; start login again") }
+            done(try v.poll_cursor(l, p.name, p.account))?
+        }
+        _ => fail .Unknown
+    }
+}
+
+pub fn rpc_ok(id: str, result: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}" }
+
+pub fn rpc_error(id: str, f: RpcFail, method: str) -> str {
+    let (code, message, data): (i64, str, str) = match f {
+        .Params(d) => (-32602, "Invalid params", std.json.encode(d))
+        .App(d) => (-32000, "Application error", std.json.encode(d))
+        .Unknown => (-32601, "Method not found", "{\"method\":${std.json.encode(method)}}")
+    }
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":\"$message\",\"data\":$data}}"
+}

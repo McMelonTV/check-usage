@@ -1,0 +1,579 @@
+/// The lab layouts of the Usage tab: accounts arranged in two dimensions, grouped by provider.
+/// They are for reading at a glance. Accounts are selected and managed in the list.
+///
+/// Color says how much is left, and shape tells the time windows apart: the 5-hour limit is the
+/// large, solid one and longer limits are thin.
+/// - Tiles: the tile fills with the 5-hour limit. Each longer limit is a line below it, cut into 7 days or 4 weeks.
+/// - Cards: one box per provider with a row per account, holding a block for the 5-hour limit and a line for the longer one.
+namespace check_usage
+
+priv const TILE_MIN: u64 = 22
+priv const TILE_HEIGHT: u64 = 3
+priv const CARD_MIN: u64 = 48
+priv const GAP: u64 = 2
+priv const WEEK: str = "week"
+priv const MONTH: str = "month"
+
+/// Screen cells that later writes may overlap. A wide character leaves its second cell empty.
+struct Pixel { text: str = " ", fg: ui.tokens.PackedColor = ui.tokens.PackedColor.default(), bg: ui.tokens.PackedColor = ui.tokens.PackedColor.default(), bold: bool = false }
+struct Canvas { width: u64, rows: Vec<Vec<Pixel>> = [] }
+
+/// Writes text and clips it to the canvas. Without a background, the cells keep the one they had.
+fn Canvas.put(mut c: Canvas, x: u64, y: u64, text: str, style: tui.Style) {
+    while c.rows.len() <= y {
+        let row: Vec<Pixel> = []
+        for _ in 0..c.width { row.push(Pixel {}) }
+        c.rows.push(row)
+    }
+    let clean = terminal.sanitize(text)
+    let at: u64 = 0
+    let col = x
+    while at < clean.len() {
+        let next = clean.next_grapheme(at)
+        let piece = clean[at..next].clone()
+        at = next
+        let w = piece.grapheme_width()
+        if w == 0 { continue }
+        if col + w > c.width { return }
+        for i in 0..w {
+            let bg = if style.background.is_default() { c.rows[y][col + i].bg } else { style.background }
+            c.rows[y][col + i] = Pixel { text: if i == 0 { piece.clone() } else { "" }, fg: style.foreground, bg, bold: style.bold }
+        }
+        col += w
+    }
+}
+
+priv fn same_look(a: Pixel, b: Pixel) -> bool { a.fg.raw() == b.fg.raw() && a.bg.raw() == b.bg.raw() && a.bold == b.bold }
+
+/// Turns rows `top..bottom` into screen lines, joining cells that look the same.
+fn Canvas.lines(c: Canvas, top: u64, bottom: u64) -> Vec<Line> {
+    let out: Vec<Line> = []
+    for y in top..bottom {
+        let l = Line {}
+        if y < c.rows.len() {
+            let row = c.rows[y].view_of()
+            let i: u64 = 0
+            while i < row.len() {
+                let text = ""
+                let from = i
+                while i < row.len() && same_look(row[i], row[from]) { text.push(row[i].text); i += 1 }
+                l.put(text, tui.Style { foreground: row[from].fg, background: row[from].bg, bold: row[from].bold })
+            }
+        }
+        out.push(l)
+    }
+    out
+}
+
+/// One limit of a lane.
+struct GridWindow {
+    used: Option<f64> = .None
+    reset_at: Option<i64> = .None
+    /// "5h", "week", "month", or the scope of a model limit.
+    label: str
+    /// How many days or weeks the window divides into.
+    parts: u64 = 1
+    scoped: bool = false
+    blocked: bool = false
+}
+
+fn GridWindow.level(w: GridWindow) -> f64 { usage.percent(w.used ?? 0.0) }
+
+/// One independent allowance: an account, or one of its model pools.
+struct GridLane {
+    row: u64
+    name: str
+    full_name: str
+    session: Option<GridWindow> = .None
+    long: Vec<GridWindow> = []
+    /// Shown instead of limits.
+    message: str = ""
+    /// Text reported besides any limits, and what to call it.
+    balance: str = ""
+    about: str = ""
+    stale: bool = false
+    resets: i64 = 0
+}
+
+/// Whether a lane can be used now, and which reset matters: the one that brings it back, or the tightest limit's.
+@derive(Copy, Eq, Show)
+struct GridStatus { known: bool = false, ready: bool = false, used: f64 = 0.0, reset_at: Option<i64> = .None }
+
+fn GridLane.status(l: GridLane) -> GridStatus {
+    let all: Vec<GridWindow> = []
+    if l.session is .Some(w) { all.push(w.clone()) }
+    for w in l.long { all.push(w.clone()) }
+    all = all.filter { w => w.used.is_some() }
+    let shared = all.filter { w => !w.scoped }
+    if shared.is_empty() && !all.is_empty() { return pool_status(all) }
+    // A used-up model limit leaves the rest of the account usable.
+    let s = GridStatus { ready: true, used: -1.0 }
+    for w in shared {
+        s.known = true
+        let used = w.level()
+        if used >= 100.0 && s.ready { s.ready = false; s.used = used; s.reset_at = w.reset_at }
+        else if used >= 100.0 { if w.reset_at is .Some(at) { if s.reset_at.is_none() || at > (s.reset_at ?? 0) { s.reset_at = .Some(at) } } }
+        else if s.ready && used > s.used { s.used = used; s.reset_at = w.reset_at }
+    }
+    s.ready = s.ready && s.known
+    s
+}
+
+/// An account with nothing but model limits is usable while any of them is.
+priv fn pool_status(pools: Vec<GridWindow>) -> GridStatus {
+    let s = GridStatus { known: true, used: 100.0 }
+    for w in pools {
+        let used = w.level()
+        if used < 100.0 { if !s.ready || used < s.used { s.ready = true; s.used = used; s.reset_at = w.reset_at } }
+        else if !s.ready { if w.reset_at is .Some(at) { if s.reset_at.is_none() || at < (s.reset_at ?? 0) { s.reset_at = .Some(at) } } }
+    }
+    s
+}
+
+/// Lanes under one heading. `short` says enough by itself when the heading does not fit.
+struct GridGroup { heading: str, short: str = "", lanes: Vec<GridLane> = [] }
+
+fn GridGroup.title(g: GridGroup, width: u64) -> str {
+    if !g.short.is_empty() && g.heading.str_width() > width && g.short.str_width() <= width { g.short.clone() } else { ui.tokens.fit(g.heading, width, .Right) }
+}
+
+priv fn grid_window(row: usage.Row, m: usage.Metric) -> GridWindow {
+    let scoped = !m.scope.is_empty()
+    let (label, parts) = if scoped { ("✦ ${m.scope}", 1u64) } else { match m.slot { "session" => ("5h", 5u64), "weekly" => (WEEK, 7u64), _ => (MONTH, 4u64) } }
+    GridWindow { used: m.used_percent, reset_at: m.reset_at, label, parts, scoped, blocked: usage.is_blocked(row, m) }
+}
+
+priv fn grid_lane(at: u64, row: usage.Row, name: str, full: str) -> GridLane {
+    let l = GridLane { row: at, name: name.clone(), full_name: full.clone(), stale: row.stale }
+    if name.trim().is_empty() { l.name = "(unnamed)"; l.full_name = "(unnamed)" }
+    for m in row.metrics {
+        if m.kind == "text" {
+            if l.balance.is_empty() { l.about = std.text.ascii_lower_str(if m.label.trim().is_empty() { "balance" } else { m.label }) } else { l.balance.push(" · ") }
+            l.balance.push(if m.text.trim().is_empty() { "-" } else { m.text })
+            continue
+        }
+        let w = grid_window(row, m)
+        if m.slot == "session" && !w.scoped && l.session.is_none() { l.session = .Some(w) } else { l.long.push(w) }
+    }
+    if row.supports_resets { l.resets = row.resets ?? 0 }
+    if l.balance.is_empty() && l.session.is_none() && l.long.is_empty() { l.message = "unavailable" }
+    l
+}
+
+/// Accounts of one provider share a group. An account with several model pools forms its own.
+fn grid_groups(rows: Vec<usage.Row>) -> Vec<GridGroup> {
+    let groups: Vec<GridGroup> = []
+    let joinable = false
+    for i in 0..rows.len() {
+        let row = rows[i].clone()
+        let several = rows.count({ r => r.provider == row.provider }) > 1
+        let brand = "${row.provider.split(" ")[0]} "
+        let short = row.name.clone()
+        if short.starts_with(brand) { let rest = short[brand.len()..short.len()].clone().trim(); if !rest.is_empty() { short = rest } }
+        if usage.has_groups(row) {
+            let g = GridGroup { heading: row.provider.clone() }
+            if row.name != row.provider && !short.trim().is_empty() {
+                g.heading.push(" · $short")
+                // Another account has the same pools, so its name matters most.
+                if several { g.short = short }
+            }
+            for part in usage.metric_rows(row) {
+                let pool = part[0].scope.clone()
+                let own = usage.Row { metrics: part.clone(), supports_resets: false, ..row.clone() }
+                for m in mut own.metrics { m.scope = "" }
+                g.lanes.push(grid_lane(i, own, pool, if several { "${row.name} $pool" } else { pool }))
+            }
+            groups.push(g)
+            joinable = false
+            continue
+        }
+        if !joinable || rows[i - 1].provider != row.provider { groups.push(GridGroup { heading: row.provider.clone() }); joinable = true }
+        let last = groups.len() - 1
+        groups[last].lanes.push(grid_lane(i, row, short, row.name))
+    }
+    groups
+}
+
+/// What every drawing step needs to know.
+struct Brush { s: usage.Settings, k: Inks, now: i64 }
+
+fn Brush.shown(b: Brush, w: GridWindow) -> f64 { if b.s.usage_display == "remaining" { 100.0 - w.level() } else { w.level() } }
+
+priv fn level_of(used: f64) -> u64 { if used >= 65.0 { 2 } else if used >= 50.0 { 1 } else { 0 } }
+
+fn Brush.color(b: Brush, w: GridWindow, stale: bool) -> ui.tokens.PackedColor {
+    if w.blocked { return b.k.blocked }
+    if stale { return b.k.warning }
+    match level_of(w.level()) { 2 => b.k.bad, 1 => b.k.warning, _ => b.k.good }
+}
+
+fn Brush.percent(b: Brush, w: GridWindow) -> str {
+    if !b.s.show_percent { return "" }
+    if w.used.is_none() { return "-" }
+    let used = w.level()
+    // Nearly empty must not read as empty.
+    if used >= 99.5 && used < 100.0 { return if b.s.usage_display == "remaining" { "<1%" } else { ">99%" } }
+    "${usage.whole(b.shown(w))}%"
+}
+
+fn Brush.reset(b: Brush, w: GridWindow) -> str {
+    if !b.s.show_reset { return "" }
+    let .Some(at) = w.reset_at else { return "" }
+    // An untouched window has nothing to count down to.
+    if w.level() <= 0.0 && at <= b.now { return "" }
+    let text = usage.countdown(at, b.now)
+    // Hours do not matter months ahead.
+    let days = text.find("d") ?? 0
+    if days > 2 { text[0..days + 1].clone() } else { text }
+}
+
+fn Brush.percent_style(b: Brush, w: GridWindow, stale: bool) -> tui.Style {
+    if w.blocked { return fg(b.k.blocked_text) }
+    if w.used.is_none() || (b.s.usage_display == "remaining" && w.level() >= 100.0) { return fg(b.k.muted) }
+    strong(b.color(w, stale))
+}
+
+/// Names of lanes that are waiting for a reset are faded.
+fn Brush.name_style(b: Brush, l: GridLane) -> tui.Style { let s = l.status(); fg(if s.known && !s.ready { b.k.muted } else { b.k.text }) }
+fn Brush.label_style(b: Brush, w: GridWindow) -> tui.Style { fg(if w.scoped && b.s.color_theme != "monochrome" { b.k.scoped } else { b.k.muted }) }
+/// Once a limit is used up, when it comes back is the news.
+fn Brush.reset_style(b: Brush, w: GridWindow) -> tui.Style { fg(if w.level() >= 100.0 { b.k.text } else { b.k.muted }) }
+
+/// How many cells of a 5-hour block are filled, and with what. Unknown and blocked limits stay unfilled.
+fn Brush.block(b: Brush, w: GridWindow, width: u64, second: bool, stale: bool) -> (u64, ui.tokens.PackedColor) {
+    if w.blocked || w.used.is_none() { return (0u64, b.k.tile) }
+    let level = if stale { 1 } else { level_of(w.level()) }
+    (filled_cells(b.shown(w), width), b.k.fills[if second { level + 3 } else { level }])
+}
+
+/// Whether cell `i` of `width` is in the filled part of a bar.
+fn Brush.fills(b: Brush, i: u64, filled: u64, width: u64) -> bool { if b.s.bar_fill == "right" { i + filled >= width } else { i < filled } }
+
+/// Writes `left` at the start and `right` at the end of a row, shortening `left` when both do not fit.
+priv fn put_ends(mut c: Canvas, x: u64, y: u64, width: u64, left: str, left_style: tui.Style, right: str, right_style: tui.Style) {
+    let room = width
+    let w = right.str_width()
+    if w > 0 { room = if room > w + 1 { room - w - 1 } else { 0 }; c.put(x + width - w, y, right, right_style) }
+    c.put(x, y, ui.tokens.fit(left, room, .Right), left_style)
+}
+
+priv fn less(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+priv fn short_scope(s: str) -> str { s.replace(" weekly", " wk").replace(" monthly", " mo") }
+priv fn resets_text(prefix: str, n: i64) -> str { if n == 0 { "" } else if n == 1 { "${prefix}1 reset" } else { "$prefix$n resets" } }
+
+/// A complete arrangement of the lanes, before scrolling. `blocks` are rows that scroll as a whole.
+struct Area { height: u64 = 0, hits: Vec<(u64, u64, u64)> = [], blocks: Vec<(u64, u64)> = [], canvas: Canvas }
+
+/// Weeks, then months, then model limits.
+fn GridLane.ordered(l: GridLane) -> Vec<GridWindow> {
+    let out: Vec<GridWindow> = []
+    for want in [WEEK, MONTH, ""] { for w in l.long { if w.label == want || (want.is_empty() && w.label != WEEK && w.label != MONTH) { out.push(w.clone()) } } }
+    out
+}
+
+/// Rows below a tile: a line and its caption per long limit, and the balance when the tile holds a limit.
+fn GridLane.captions(l: GridLane) -> u64 { 2 * l.long.len() + (if l.session.is_some() && !l.balance.is_empty() { 1 } else { 0 }) }
+
+/// Whether a lane has a tile. One with only longer limits has just its lines: an unfilled tile would read as a used-up 5-hour limit.
+fn GridLane.tiled(l: GridLane) -> bool { l.session.is_some() || !l.message.is_empty() || !l.balance.is_empty() }
+
+/// Packs groups side by side, filling gaps in earlier rows with later groups that fit.
+priv fn tile_area(groups: Vec<GridGroup>, width: u64, b: Brush) -> Area {
+    let capacity = std.num.max(1u64, (width + GAP) / (TILE_MIN + GAP))
+    let tile = (width + GAP) / capacity - GAP
+    let strips: Vec<Vec<GridGroup>> = []
+    let used: Vec<u64> = []
+    for g in groups {
+        let earliest: u64 = 0
+        let from: u64 = 0
+        while from < g.lanes.len() {
+            let to = std.num.min(from + capacity, g.lanes.len())
+            let i = earliest
+            while i < strips.len() && used[i] + to - from > capacity { i += 1 }
+            if i == strips.len() { strips.push([]); used.push(0) }
+            strips[i].push(GridGroup { heading: g.heading.clone(), short: g.short.clone(), lanes: g.lanes.slice(from, to) })
+            used[i] += to - from
+            // The rest of a split group stays below its start.
+            earliest = i + 1
+            from = to
+        }
+    }
+    let a = Area { canvas: Canvas { width } }
+    for i in 0..strips.len() {
+        // A row without any tiles only needs one line for the names.
+        let body: u64 = 1
+        let extra: u64 = 0
+        for g in strips[i] { for l in g.lanes { if l.tiled() { body = TILE_HEIGHT }; extra = std.num.max(extra, l.captions()) } }
+        if i > 0 { a.height += 1 }
+        let top = a.height
+        // Heading, tiles or names, then the lines and captions.
+        a.height += 1 + body + extra
+        a.blocks.push((top, a.height))
+        let x: u64 = 0
+        for g in strips[i] {
+            let span = g.lanes.len() * (tile + GAP) - GAP
+            let title = g.title(span)
+            a.canvas.put(x, top, title, strong(b.k.text))
+            let rule = less(span, title.str_width() + 1)
+            if rule > 0 { a.canvas.put(x + span - rule, top, "─".repeat(rule), fg(b.k.border)) }
+            for l in g.lanes {
+                a.hits.push((top, 1 + body + extra, l.row))
+                paint_tile(mut a.canvas, x, top + 1 + body, tile, l, b)
+                x += tile + GAP
+            }
+        }
+    }
+    a
+}
+
+/// Draws a lane whose lines start at row `lines`, with its tile, or just its name, right above them.
+priv fn paint_tile(mut c: Canvas, x: u64, lines: u64, width: u64, l: GridLane, b: Brush) {
+    let pad: u64 = 0
+    let y = less(lines, TILE_HEIGHT)
+    let name_at = lines - 1
+    if l.tiled() {
+        pad = 1
+        name_at = y + 1
+        let (filled, fill) = if l.session is .Some(w) { b.block(w, width, false, l.stale) } else { (0u64, b.k.tile) }
+        for i in 0..width {
+            let color = if b.fills(i, filled, width) { fill } else { b.k.tile }
+            c.put(x + i, y, "▄", fg(color))
+            for row in [y + 1, y + 2] { c.put(x + i, row, " ", tui.Style { background: color }) }
+        }
+    }
+    let inner = width - 2 * pad
+    let name = tui.Style { bold: true, ..b.name_style(l) }
+    put_ends(mut c, x + pad, name_at, inner, l.name, name, if l.stale { "stale" } else { resets_text("", l.resets) }, fg(b.k.text))
+    if !l.message.is_empty() { c.put(x + pad, y + 2, ui.tokens.fit(l.message, inner, .Right), fg(b.k.muted)) }
+    else if l.session is .Some(w) {
+        let done = w.used.is_none() || w.level() >= 100.0
+        let gone = fg(b.k.blocked_text)
+        let left = "${w.label} ${b.percent(w)}"
+        put_ends(mut c, x + pad, y + 2, inner, left.trim(), if w.blocked { gone } else if done { fg(b.k.muted) } else { strong(b.k.text) },
+            if w.blocked { "blocked" } else { b.reset(w) }, if w.blocked { gone } else { fg(b.k.text) })
+    }
+    else if !l.balance.is_empty() { c.put(x + pad, y + 2, ui.tokens.fit(l.balance, inner, .Right), fg(b.k.text)) }
+
+    let at = lines
+    for w in l.ordered() {
+        paint_cut_line(mut c, x, at, width, w, l.stale, b)
+        let percent = b.percent(w)
+        let note = b.reset(w)
+        let label = ui.tokens.fit(short_scope(w.label), std.num.max(1u64, less(inner, percent.str_width() + note.str_width() + 2)), .Right)
+        put_ends(mut c, x + pad, at + 1, inner, label, b.label_style(w), note, b.reset_style(w))
+        c.put(x + pad + label.str_width() + 1, at + 1, percent, b.percent_style(w, l.stale))
+        at += 2
+    }
+    if l.session.is_some() && !l.balance.is_empty() { put_ends(mut c, x + pad, at, inner, l.about, fg(b.k.muted), ui.tokens.fit(l.balance, inner, .Right), fg(b.k.text)) }
+}
+
+/// A thin bar cut into the window's days or weeks.
+priv fn paint_cut_line(mut c: Canvas, x: u64, y: u64, width: u64, w: GridWindow, stale: bool, b: Brush) {
+    let cuts: Vec<u64> = []
+    for i in 1..w.parts { cuts.push((2 * i * (width + 1) + w.parts) / (2 * w.parts) - 1) }
+    let solid = width - cuts.len()
+    let filled = if w.used.is_some() { filled_cells(b.shown(w), solid) } else { 0u64 }
+    let seen: u64 = 0
+    for i in 0..width {
+        if cuts.contains(i) { continue }
+        c.put(x + i, y, "━", fg(if b.fills(seen, filled, solid) { b.color(w, stale) } else { b.k.track }))
+        seen += 1
+    }
+}
+
+/// The long limit most accounts of a card have. It is named once below the card, every other one where it is drawn.
+fn GridGroup.line_label(g: GridGroup) -> str {
+    let weeks: u64 = 0
+    let months: u64 = 0
+    for l in g.lanes { for w in l.long { if w.label == WEEK { weeks += 1 } else if w.label == MONTH { months += 1 } } }
+    if weeks + months == 0 { "" } else if weeks >= months { WEEK } else { MONTH }
+}
+
+/// One row of a lane: a limit drawn as a line, or a balance. `label` is empty for the limit named below the card.
+struct CardRow { window: Option<GridWindow> = .None, label: str = "", text: str = "" }
+
+/// The first row also holds the lane's name, and its 5-hour block or whatever stands in for it.
+fn GridLane.card_rows(l: GridLane, common: str) -> Vec<CardRow> {
+    let first = CardRow {}
+    let named: Vec<CardRow> = []
+    for w in l.long {
+        if first.window.is_none() && !w.scoped && w.label == common { first.window = .Some(w.clone()) }
+        else { named.push(CardRow { window: .Some(w.clone()), label: w.label.clone() }) }
+    }
+    // Without a block there is room for the label.
+    if first.window.is_none() && !named.is_empty() && l.session.is_none() && l.message.is_empty() && l.balance.is_empty() { first = named[0].clone(); named = named.slice(1, named.len()) }
+    if l.session.is_some() && !l.balance.is_empty() { named.push(CardRow { label: l.about.clone(), text: l.balance.clone() }) }
+    let out: Vec<CardRow> = [first]
+    for r in move named { out.push(r) }
+    out
+}
+
+/// Stacks one box per provider into columns, each box going to the column that is shortest so far.
+priv fn card_area(groups: Vec<GridGroup>, width: u64, b: Brush) -> Area {
+    let columns = std.num.max(1u64, (width + GAP) / (CARD_MIN + GAP))
+    let card = (width + GAP) / columns - GAP
+    let heights: Vec<u64> = []
+    for _ in 0..columns { heights.push(0) }
+    let a = Area { canvas: Canvas { width } }
+    for g in groups {
+        let col: u64 = 0
+        for i in 1..columns { if heights[i] < heights[col] { col = i } }
+        let y = heights[col]
+        let height: u64 = 2
+        for l in g.lanes {
+            let n = l.card_rows(g.line_label()).len()
+            a.hits.push((y + height - 1, n, l.row))
+            height += n
+        }
+        paint_card(mut a.canvas, col * (card + GAP), y, card, height, g, b)
+        heights[col] += height
+    }
+    for h in heights { a.height = std.num.max(a.height, h) }
+    for row in 0..a.height { a.blocks.push((row, row + 1)) }
+    a
+}
+
+priv fn paint_card(mut c: Canvas, x: u64, y: u64, width: u64, height: u64, g: GridGroup, b: Brush) {
+    let border = fg(b.k.border)
+    c.put(x, y, "╭${"─".repeat(width - 2)}╮", border)
+    for row in y + 1..y + height - 1 { c.put(x, row, "│", border); c.put(x + width - 1, row, "│", border) }
+    c.put(x, y + height - 1, "╰${"─".repeat(width - 2)}╯", border)
+
+    let ready: u64 = 0
+    let known: u64 = 0
+    let resets: i64 = 0
+    for l in g.lanes { resets += l.resets; let s = l.status(); if s.known { known += 1; if s.ready { ready += 1 } } }
+    let room = width - 6
+    if known > 0 {
+        let text = if ready == 0 { "none ready" } else if ready < known { "$ready of $known ready" } else { "ready" }
+        text.push(resets_text(", ", resets))
+        let at = x + width - 6 - text.len()
+        c.put(at, y, " ● $text ", fg(b.k.muted))
+        c.put(at + 1, y, "●", fg(if ready == 0 { b.k.bad } else { b.k.good }))
+        room = less(room, text.len() + 5)
+    }
+    c.put(x + 2, y, " ${g.title(room)} ", strong(b.k.text))
+
+    // Name, 5-hour block and longer limit share the width inside the border.
+    let inner = width - 4
+    let name_w = 14 + (inner - 44) / 5
+    let block_w = 12 + (inner - 44) / 5
+    let common = g.line_label()
+    let row = y + 1
+    for i in 0..g.lanes.len() {
+        paint_card_lane(mut c, x + 2, row, inner, name_w, block_w, i % 2 == 1, g.lanes[i], common, b)
+        row += g.lanes[i].card_rows(common).len()
+    }
+    if g.lanes.any({ l => l.session.is_some() }) { c.put(x + 2 + name_w, y + height - 1, " ■ 5h ", fg(b.k.muted)) }
+    if !common.is_empty() { c.put(x + 3 + name_w + block_w, y + height - 1, " ━ $common ", fg(b.k.muted)) }
+}
+
+priv fn paint_card_lane(mut c: Canvas, x: u64, y: u64, width: u64, name_w: u64, block_w: u64, second: bool, l: GridLane, common: str, b: Brush) {
+    put_ends(mut c, x, y, name_w - 1, l.name, b.name_style(l), if l.stale { "stale" } else { "" }, fg(b.k.warning))
+    let block_at = x + name_w
+    let line_at = block_at + block_w + 1
+    let rows = l.card_rows(common)
+    if !l.message.is_empty() { c.put(block_at, y, ui.tokens.fit(" ${l.message}", width - name_w, .Right), fg(b.k.muted)) }
+    else if l.session is .Some(w) { paint_block(mut c, block_at, y, block_w, w, second, l.stale, b) }
+    else if !l.balance.is_empty() { c.put(block_at, y, ui.tokens.fit(" ${l.balance}", if rows[0].window.is_some() { block_w } else { width - name_w }, .Right), fg(b.k.text)) }
+
+    let percent_w: u64 = if b.s.show_percent { 5 } else { 0 }
+    let reset_w: u64 = if b.s.show_reset { 7 } else { 0 }
+    let bar_w = x + width - line_at - percent_w - reset_w
+    for i in 0..rows.len() {
+        let r = rows[i].clone()
+        if !r.label.is_empty() {
+            // On the first row the label shares its space with the name.
+            let room = if i > 0 { name_w + block_w } else if l.stale { block_w } else { name_w + block_w - std.num.min(name_w - 1, l.name.str_width()) - 1 }
+            let label = if r.label.str_width() > room { ui.tokens.fit(short_scope(r.label), room, .Right) } else { r.label }
+            c.put(line_at - 1 - label.str_width(), y + i, label, if r.window is .Some(w) { b.label_style(w) } else { fg(b.k.muted) })
+        }
+        if !r.text.is_empty() { c.put(line_at, y + i, ui.tokens.fit(r.text, x + width - line_at, .Right), fg(b.k.text)) }
+        let .Some(w) = r.window else { continue }
+        let filled = if w.used.is_some() { filled_cells(b.shown(w), bar_w) } else { 0u64 }
+        for n in 0..bar_w {
+            if b.fills(n, filled, bar_w) { c.put(line_at + n, y + i, "━", fg(b.color(w, l.stale))) } else { c.put(line_at + n, y + i, "─", fg(b.k.track)) }
+        }
+        let percent = b.percent(w)
+        c.put(line_at + bar_w + percent_w - percent.str_width(), y + i, percent, b.percent_style(w, l.stale))
+        let reset = b.reset(w)
+        c.put(x + width - reset.str_width(), y + i, reset, b.reset_style(w))
+    }
+}
+
+/// A limit as a filled block with its values on top.
+priv fn paint_block(mut c: Canvas, x: u64, y: u64, width: u64, w: GridWindow, second: bool, stale: bool, b: Brush) {
+    let (filled, fill) = b.block(w, width, second, stale)
+    for i in 0..width { c.put(x + i, y, " ", tui.Style { background: if b.fills(i, filled, width) { fill } else { b.k.tile } }) }
+    if w.blocked { c.put(x + 1, y, "blocked", fg(b.k.blocked_text)); return }
+    let done = w.used.is_none() || w.level() >= 100.0
+    put_ends(mut c, x + 1, y, width - 2, b.percent(w), if done { fg(b.k.muted) } else { strong(b.k.text) }, b.reset(w), fg(b.k.text))
+}
+
+/// Counts what is usable now and says what comes back next.
+priv fn grid_summary(groups: Vec<GridGroup>, b: Brush) -> Line {
+    let ready: u64 = 0
+    let known: u64 = 0
+    let next: Vec<(str, i64)> = []
+    for g in groups { for l in g.lanes {
+        let s = l.status()
+        if !s.known { continue }
+        known += 1
+        if s.ready { ready += 1 } else if s.reset_at is .Some(at) { next.push((l.full_name.clone(), at)) }
+    } }
+    let line = Line {}
+    if known == 0 { return line }
+    line.put("●", fg(if ready == 0 { b.k.bad } else { b.k.good }))
+    line.put(" ", tui.Style {})
+    line.put("$ready of $known ready", strong(b.k.text))
+    if next.is_empty() { return line }
+    next.sort_by { x, y => x.1.cmp(y.1) }
+    line.put("   next back  ", fg(b.k.muted))
+    for i in 0..std.num.min(3u64, next.len()) {
+        if i > 0 { line.put(" · ", fg(b.k.muted)) }
+        line.put("${next[i].0} ", fg(b.k.text))
+        line.put(usage.countdown(next[i].1, b.now), fg(b.k.muted))
+    }
+    line
+}
+
+/// The part of a grid that fits on screen. `scroll` is the first visible block and `last` the last useful one.
+pub struct GridView { pub lines: Vec<Line>, pub scroll: u64 = 0, pub last: u64 = 0 }
+
+/// Lays out the chosen grid in `height` lines. `.None` in the list layout, and when the terminal is
+/// too short for the grid, in which case the list is shown instead.
+pub fn grid_view(d: Dash, width: u64, height: u64, k: Inks) -> Option<GridView> {
+    if d.rows.is_empty() || d.settings.usage_layout == "list" { return .None }
+    let b = Brush { s: d.settings.clone(), k, now: d.now() }
+    let groups = grid_groups(d.rows)
+    let area = if d.settings.usage_layout == "tiles" { tile_area(groups, width, b) } else { card_area(groups, width, b) }
+    let v = GridView { lines: [Line {}] }
+    // Scrolling needs room for the tallest block and the hint below it.
+    let need: u64 = 1
+    for x in area.blocks { need = std.num.max(need, x.1 - x.0 + 1) }
+    need = std.num.min(need, area.height)
+    let summary = grid_summary(groups, b)
+    if summary.width > 0 && need + 3 <= height { v.lines.push(summary.clipped(width)); v.lines.push(Line {}) }
+    let room = less(height, v.lines.len())
+    if need > room { return .None }
+    let top: u64 = 0
+    let bottom = area.height
+    if area.height > room {
+        room -= 1
+        let end = area.blocks.len() - 1
+        v.last = end
+        while v.last > 0 && area.height - area.blocks[v.last - 1].0 <= room { v.last -= 1 }
+        v.scroll = std.num.min(d.scroll, v.last)
+        top = area.blocks[v.scroll].0
+        for i in v.scroll..end + 1 { if area.blocks[i].1 - top > room { break }; bottom = area.blocks[i].1 }
+    }
+    for l in move area.canvas.lines(top, bottom) { v.lines.push(l) }
+    if bottom - top < area.height {
+        let shown = Set.new<u64>()
+        for h in area.hits { if h.0 >= top && h.0 + h.1 <= bottom { let _ = shown.insert(h.2) } }
+        let hint = Line {}
+        hint.put("showing ${shown.len()} of ${d.rows.len()} accounts, ↑/↓ to scroll", fg(k.muted))
+        v.lines.push(hint)
+    }
+    .Some(v)
+}

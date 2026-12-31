@@ -1,0 +1,281 @@
+/// Reads usage through tools installed on this machine. Commands come from the server's own files and never from clients.
+namespace server
+
+priv const MAX_OUTPUT: u64 = 1_048_576
+priv const AGY_RPC: str = "/exa.language_server_pb.LanguageServerService/GetUserStatus"
+
+pub shareable service Native {
+    /// `want_plan` asks agy for its plan too, which briefly starts it.
+    fn fetch(config: NativeConfig, want_plan: bool) -> providers.NativeReport fails { providers.Fail };
+}
+
+/// Seconds between reads. Each tool has a floor.
+pub fn NativeConfig.interval(c: NativeConfig) -> i64 {
+    let floor = match c.driver { "agy" => 300, "codex" => 30, _ => 60 }
+    std.num.max(floor, c.refresh_seconds ?? 0)
+}
+
+/// agy's plan is read daily once known, and hourly until then.
+pub fn plan_due(plan: str, checked: i64, now: i64) -> bool { now - checked >= (if plan.is_empty() { 3_600 } else { 86_400 }) }
+
+priv fn set_env(mut env: Vec<str>, key: str, value: str) {
+    let prefix = "$key="
+    env = env.filter { e => !e.starts_with(prefix) }
+    env.push("$key=$value")
+}
+
+/// This process's environment as `KEY=VALUE` entries, taken once at startup.
+pub fn environment() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for e in std.sys.Env.vars_bytes() {
+        let key = e.key.to_str() catch { std.Malformed { .. } => continue }
+        let value = e.value.to_str() catch { std.Malformed { .. } => continue }
+        out.push("$key=$value")
+    }
+    out
+}
+
+priv fn get_env(env: Vec<str>, key: str, fallback: str) -> str {
+    let prefix = "$key="
+    for e in env { if e.starts_with(prefix) { return e[prefix.len()..e.len()].clone() } }
+    fallback.clone()
+}
+
+/// The full path of a program: as given when it has a slash, or the first match on `PATH`.
+priv fn find_program(name: str, env: Vec<str>) -> Option<str> needs { std.sys.Fs } {
+    if name.contains("/") { return if std.sys.Fs.exists(name) ?? false { .Some(name.clone()) } else { .None } }
+    for dir in get_env(env, "PATH", "/usr/local/bin:/usr/bin:/bin").split(":") {
+        if dir.is_empty() { continue }
+        let path = std.path.join(dir, name)
+        if std.sys.Fs.exists(path) ?? false { return .Some(path) }
+    }
+    .None
+}
+
+/// Keeps agy from opening a sign-in browser or updating itself during a read.
+priv fn guard_agy(dir: str, mut env: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bin = std.path.join(dir, "browser-guard")
+    std.sys.Fs.create_dir_mode(bin, 0o700)?
+    for name in ["open", "xdg-open"] {
+        let file = std.sys.AtomicFile.create(std.path.join(bin, name), 0o700)?
+        try { file.write_all("#!/bin/sh\nexit 1\n")? } catch { e => { std.sys.AtomicFile.abort(move file); fail e } }
+        std.sys.AtomicFile.commit(move file)?
+    }
+    let path = get_env(env, "PATH", "/usr/bin:/bin")
+    set_env(mut env, "PATH", "$bin:$path")
+    set_env(mut env, "BROWSER", std.path.join(bin, "xdg-open"))
+    set_env(mut env, "AGY_CLI_DISABLE_AUTO_UPDATE", "true")
+}
+
+/// Runs a one-shot tool and returns what it printed.
+priv fn run_tool(program: str, args: Vec<str>, dir: str, env: Vec<str>, name: str, seconds: i64) -> str needs { std.sys.Process } fails { providers.Fail } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.cwd = dir.clone()
+    cmd.env = .Some(env.clone())
+    cmd.stderr = .Null
+    cmd.timeout_ns = seconds.to_u64() * 1_000_000_000
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { kind, .. } if kind is .TimedOut => fail .Other("$name usage probe took too long")
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => fail .Other("$name usage command failed; check its login on the server")
+    }
+    if out.stdout.len() > MAX_OUTPUT { fail .Other("native usage output exceeds 1 MiB") }
+    out.stdout
+}
+
+priv fn rpc_line(id: u64, method: str, params: str) -> str { "{\"id\":$id,\"method\":\"$method\",\"params\":$params}\n" }
+
+/// Waits for the reply to `id`, skipping notifications.
+priv fn read_reply(mut child: std.sys.IoChild, mut buf: std.bytes.Bytes, mut at: u64, id: u64, method: str, deadline: u64) -> std.json.Value
+    needs { std.sys.Clock } fails { providers.Fail } {
+    loop {
+        let bytes = buf.view_of()
+        let end = at
+        while end < bytes.len() && bytes[end] != '\n' { end += 1 }
+        if end < bytes.len() {
+            let line = std.json.Value.parse_bytes(bytes[at..end]) catch { std.json.Bad { .. } => fail .Other("invalid native Codex RPC response") }
+            at = end + 1
+            let got: Option<u64> = if line.get_view("id") is .Some(x) { x.as_u64() } else { .None }
+            if line.get_view("method").is_some() && line.get_view("id").is_some() { fail .Other("Codex requested an interactive action; sign in on the server") }
+            if got != .Some(id) { continue }
+            if line.get_view("error") is .Some(e) && !e.is_null() { fail .Other("native Codex $method failed; check the server's CLI login") }
+            if line.get_view("result") is .Some(r) { return r.to_owned() }
+            return .Null
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail .Other("native Codex took too long to answer") }
+        if buf.len() > 4 * MAX_OUTPUT { fail .Other("native Codex output is too large") }
+        let n = child.read_stdout_within(mut buf, deadline - now) catch { std.sys.IoError { .. } => fail .Other("native Codex took too long to answer") }
+        if n == 0 { fail .Other("Codex app-server closed before returning usage") }
+    }
+}
+
+priv fn text_at(v: std.json.Value, key: str) -> str { if v.get_view(key) is .Some(x) { x.as_str() ?? "" } else { "" } }
+
+priv fn talk_to_codex(mut child: std.sys.IoChild, seconds: i64) -> providers.NativeReport needs { std.sys.Clock } fails { providers.Fail } {
+    let deadline = std.sys.Clock.now() + seconds.to_u64() * 1_000_000_000
+    let buf = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let closed = "cannot write native Codex request"
+    child.write_all(rpc_line(1, "initialize", r#"{"clientInfo":{"name":"check_usage","version":"0.1.0"}}"#)) catch { std.sys.IoError { .. } => fail .Other(closed) }
+    let _ = read_reply(mut child, mut buf, mut at, 1, "initialize", deadline)?
+    child.write_all("{\"method\":\"initialized\"}\n") catch { std.sys.IoError { .. } => fail .Other(closed) }
+    child.write_all(rpc_line(2, "account/read", r#"{"refreshToken":false}"#)) catch { std.sys.IoError { .. } => fail .Other(closed) }
+    let who = read_reply(mut child, mut buf, mut at, 2, "account/read", deadline)?
+    let .Some(account) = who.get_view("account") else { fail .SignIn("Codex subscription login required on the server") }
+    if text_at(account, "type") != "chatgpt" { fail .SignIn("Codex subscription login required on the server") }
+    child.write_all(rpc_line(3, "account/rateLimits/read", "null")) catch { std.sys.IoError { .. } => fail .Other(closed) }
+    let limits = read_reply(mut child, mut buf, mut at, 3, "account/rateLimits/read", deadline)?
+    let out = providers.parse_native_codex(limits.encode())?
+    out.email = text_at(account, "email")
+    out.account_id = text_at(who, "userId")
+    if out.reading.plan.is_empty() { out.reading.plan = text_at(account, "planType") }
+    out
+}
+
+priv fn read_codex(program: str, dir: str, env: Vec<str>, seconds: i64) -> providers.NativeReport needs { std.sys.Clock, std.sys.Process } fails { providers.Fail } {
+    let cmd = std.sys.command(program)
+    cmd.args = ["app-server"]
+    cmd.cwd = dir.clone()
+    cmd.env = .Some(env.clone())
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
+    let child = std.sys.spawn_io(cmd, options) catch { std.sys.IoError { .. } => fail .Other("cannot start Codex app-server") }
+    let answer = try talk_to_codex(mut child, seconds)
+    child.abort()
+    answer?
+}
+
+/// The same for systems without `/proc`, such as macOS.
+priv fn lsof_ports(pid: u32) -> Vec<u16> needs { std.sys.Process } {
+    let cmd = std.sys.command("lsof")
+    cmd.args = ["-nP", "-a", "-iTCP", "-sTCP:LISTEN", "-p", std.text.show(pid), "-Fn"]
+    cmd.stderr = .Null
+    cmd.timeout_ns = 2_000_000_000
+    let text = std.sys.Process.run(cmd) catch { std.sys.IoError { .. } | std.sys.Nonzero { .. } => return [] }
+    let out: Vec<u16> = []
+    for line in text.stdout.lines() {
+        if !line.starts_with("n") { continue }
+        let parts = line.trim().split(":")
+        let port: Option<u64> = try std.num.parse_u64(parts[parts.len() - 1])
+        if port is .Some(p) && p > 0 && p < 65_536 { out.push(p.to_u16()) }
+    }
+    out
+}
+
+/// Loopback TCP ports that process `pid` listens on.
+priv fn listening_ports(pid: u32) -> Vec<u16> needs { std.sys.Fs, std.sys.Process } {
+    let inodes = Set.new<str>()
+    let fds = std.sys.Fs.list("/proc/$pid/fd") catch { std.sys.IoError { .. } => return lsof_ports(pid) }
+    for f in fds {
+        let link = std.sys.Fs.read_link("/proc/$pid/fd/${f.name}") catch { std.sys.IoError { .. } => continue }
+        if link.starts_with("socket:[") && link.ends_with("]") { let _ = inodes.insert(link[8..link.len() - 1].clone()) }
+    }
+    let out: Vec<u16> = []
+    for table in ["tcp", "tcp6"] {
+        let text = std.sys.Fs.read_text("/proc/$pid/net/$table") catch { std.sys.IoError { .. } | std.Malformed { .. } => continue }
+        for line in text.lines() {
+            let fields = line.split(" ").filter { x => !x.is_empty() }
+            // local address, then state (0A is listening), then the socket's inode.
+            if fields.len() < 10 || fields[3] != "0A" || !inodes.contains(fields[9]) { continue }
+            let local = fields[1].split(":")
+            let bytes = std.enc.hex_decode_vec(local[local.len() - 1]) catch { std.Malformed { .. } => continue }
+            if bytes.len() == 2 { out.push(bytes[0].to_u16() * 256 + bytes[1].to_u16()) }
+        }
+    }
+    out
+}
+
+priv const AGY_ASK: str = r#"{"metadata":{"ideName":"antigravity","extensionName":"antigravity","locale":"en","ideVersion":"unknown"}}"#
+
+/// Asks agy's port with a self-signed certificate. Blood's TLS client always verifies certificates,
+/// so `curl` makes this one call, to this machine only. The token goes through standard input,
+/// where other users cannot see it.
+priv fn ask_agy_https(port: u16, token: str, env: Vec<str>) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { providers.Fail } {
+    let .Some(curl) = find_program("curl", env) else { fail .Other("agy status server needs curl") }
+    let config = "url = \"https://127.0.0.1:$port$AGY_RPC\"\ninsecure\nsilent\nfail\nnoproxy = \"*\"\nmax-time = 3\nmax-filesize = 1048576\n"
+    for h in ["Content-Type: application/json", "Connect-Protocol-Version: 1", "X-Codeium-Csrf-Token: $token"] { config.push("header = \"$h\"\n") }
+    config.push("data = ${std.json.encode(AGY_ASK)}\n")
+    let cmd = std.sys.command(curl)
+    cmd.args = ["-q", "--config", "-"]
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }) catch { std.sys.IoError { .. } => fail .Other("agy status server needs curl") }
+    let buf = std.bytes.Bytes.new()
+    let sent = try child.write_all(config)
+    child.close_stdin()
+    let deadline = std.sys.Clock.now() + 4_000_000_000
+    while sent.is_ok() && buf.len() <= MAX_OUTPUT && std.sys.Clock.now() < deadline {
+        let n = child.read_stdout_within(mut buf, deadline - std.sys.Clock.now()) ?? 0
+        if n == 0 { break }
+    }
+    child.abort()
+    if buf.is_empty() { fail .Other("agy status server is not reachable") }
+    providers.parse_agy_plan(std.text.from_utf8_lossy(buf.view_of()))?
+}
+
+priv fn ask_agy(port: u16, token: str) -> str needs { http.Client } fails { providers.Fail } {
+    let req = http.ClientRequest.post("http://127.0.0.1:$port$AGY_RPC")
+        .with_json_body(AGY_ASK)
+        .with_timeout(http.ClientTimeout { connect_ms: 1_000, headers_ms: 3_000, total_ms: 3_000, idle_ms: 3_000 })
+    let signed = providers.with_headers(move req, [("Connect-Protocol-Version", "1"), ("X-Codeium-Csrf-Token", token.clone())])?
+    let r = providers.checked(try http.Client.execute(signed), "agy status request", true)?
+    providers.parse_agy_plan(r.text() ?? "")?
+}
+
+/// Starts agy in a terminal just long enough to ask its status server for the plan.
+priv fn read_agy_plan(program: str, dir: str, env: Vec<str>) -> str
+    needs { http.Client, pty.PtySys, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } fails { providers.Fail } {
+    let token = std.enc.hex_str(providers.random_bytes(16)?)
+    let vars: Vec<(str, str)> = []
+    for e in env { let at = e.find("=") ?? continue; vars.push((e[0..at].clone(), e[at + 1..e.len()].clone())) }
+    vars.push(("ANTIGRAVITY_SERVER_CSRF_TOKEN", token.clone()))
+    let term = pty.Pty.spawn(program, [], pty.SpawnOptions { cwd: dir.clone(), env: .Clear(vars), size: pty.WinSize.new(40, 120) }) catch { std.sys.IoError { .. } => fail .Other("cannot start agy for its plan") }
+    let pid = term.process_id().raw()
+    let deadline = std.sys.Clock.now() + 30_000_000_000
+    let sink = std.bytes.Bytes.new()
+    let plan = ""
+    while plan.is_empty() && std.sys.Clock.now() < deadline {
+        // Its screen output has to be drained, or agy stops when the terminal buffer fills.
+        let _ = try term.read_within(mut sink, std.time.millis(250))
+        sink.clear()
+        if term.is_eof() { break }
+        for port in listening_ports(pid) {
+            let said = try ask_agy(port, token)
+            if said is .Err(.Http { .. }) || said is .Err(.Other(_)) { said = try ask_agy_https(port, token, env) }
+            match said {
+                .Ok(p) => if !p.is_empty() { plan = p.clone() }
+                .Err(.SignIn(_)) => deadline = 0
+                .Err(_) => {}
+            }
+        }
+    }
+    term.kill_and_close()
+    plan
+}
+
+pub layer Native.Live(move base: Vec<str>): Native needs { http.Client, pty.PtySys, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    fn fetch(config: NativeConfig, want_plan: bool) -> providers.NativeReport fails { providers.Fail } {
+        let name = if config.executable.is_empty() { config.driver.clone() } else { config.executable.clone() }
+        let .Some(program) = find_program(name, base) else { fail .Other("${config.driver} CLI is not installed on the server") }
+        let seconds = if (config.timeout_seconds ?? 0) > 0 { config.timeout_seconds ?? 90 } else { 90 }
+        let dir = std.path.join(get_env(base, "TMPDIR", "/tmp"), "check-usage-probe-${std.enc.hex_str(providers.random_bytes(8)?)}")
+        let env = base.clone()
+        for key in config.env.keys_view() { set_env(mut env, key, config.env.lookup(key) ?? "") }
+        let ready = try { std.sys.Fs.create_dir_mode(dir, 0o700)?; if config.driver == "agy" { guard_agy(dir, mut env)? } }
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        if ready is .Err(_) { fail .Other("cannot create private native probe directory") }
+        match config.driver {
+            "codex" => read_codex(program, dir, env, seconds)?
+            "agy" => {
+                let out = providers.NativeReport { reading: providers.parse_agy(run_tool(program, ["-p", "/usage", "--output-format", "json"], dir, env, "agy", seconds)?)? }
+                // Usage is complete without the plan.
+                if want_plan { out.reading.plan = read_agy_plan(program, dir, env) ?? "" }
+                out
+            }
+            _ => {
+                let text = run_tool(program, config.args, dir, env, "json", seconds)?
+                let reading = std.json.decode<providers.Reading>(text) catch { std.json.Bad { .. } => fail .Other("native adapter returned invalid usage JSON") }
+                providers.check_reading(reading)?
+                providers.NativeReport { reading }
+            }
+        }
+    }
+}

@@ -1,0 +1,39 @@
+namespace check_usage
+
+test "the Tailscale address is the one that forwards to this server" {
+    let s = r#"{"Web":{"other.tail1.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:3000"}}},"home.tail1.ts.net:443":{"Handlers":{"/":{"Proxy":"http://localhost:8787/"}}}}}"#
+    assert serve_origin(s, "127.0.0.1:8787") == "https://home.tail1.ts.net"
+    assert serve_origin(s, "127.0.0.1:9999") == ""
+    assert serve_origin("not json", "127.0.0.1:8787") == ""
+    assert tailnet_origin(r#"{"Self":{"DNSName":"home.tail1.ts.net."}}"#) == "https://home.tail1.ts.net"
+    assert tailnet_origin("{}") == ""
+}
+
+test "a service file keeps its settings when it is rewritten" {
+    let t = unit_text("/opt/my tools/check-usage", "/etc/100% \"x\"/server.json", "/usr/bin:/home/me/.local/bin")
+    assert t.contains("ExecStart=\"/opt/my tools/check-usage\" server --config \"/etc/100%% \\\"x\\\"/server.json\" serve\n")
+    assert t.contains("Environment=\"CHECK_USAGE_SERVICE_BINARY=/opt/my tools/check-usage\"")
+    assert unit_settings(t) == ("/etc/100% \"x\"/server.json", "/usr/bin:/home/me/.local/bin")
+    assert unit_settings(unit_text("/bin/cu", "", "")) == ("", "")
+}
+
+test "mise installs are recognised and use the path that stays valid" {
+    provide { std.sys.MemFs } {
+        let m = mise_install("/home/me/.local/share/mise/installs/github-x/1.2.3/check-usage")
+        assert m == .Some(Mise { tool_dir: "/home/me/.local/share/mise/installs/github-x", rel: "check-usage" })
+        assert mise_install("/usr/local/bin/check-usage").is_none()
+        assert mise_install("/srv/installs/tool/1/check-usage").is_none()
+        assert stable_path("/usr/local/bin/check-usage") == "/usr/local/bin/check-usage"
+    }
+}
+
+test "release tags and checksums are read strictly" {
+    assert tag_from_redirect("https://github.com/a/b/releases/tag/v0.4.1") == "v0.4.1"
+    assert tag_from_redirect("https://github.com/a/b/releases/tag/v1/../../x") == ""
+    assert tag_from_redirect("https://github.com/a/b/releases") == ""
+    let sum = "a".repeat(64)
+    assert listed_sum("${"b".repeat(64)}  other.tar.gz\n$sum *./check-usage-linux-amd64.tar.gz\n", "check-usage-linux-amd64.tar.gz") == sum
+    assert listed_sum("abc  check-usage-linux-amd64.tar.gz", "check-usage-linux-amd64.tar.gz") == ""
+}
+
+test "a damaged release archive is refused" { assert (try unpack([1, 2, 3])).is_err() }

@@ -1,0 +1,165 @@
+/// Providers that need only an API key.
+namespace providers
+
+pub fn fetch_api_key(provider: str, key: str, agent: str) -> Reading needs { http.Client } fails { Fail } {
+    let k = key.trim()
+    if k.is_empty() { fail .SignIn("missing API key") }
+    match provider {
+        "opencode-go" => opencode(k, agent)?
+        "deepseek" => deepseek(k, agent)?
+        "fireworks" => fireworks(k, agent)?
+        "vercel" | "vercel-token-pass" => vercel(k, agent)?
+        _ => fail .Other("provider \"$provider\" does not support API-key usage")
+    }
+}
+
+@derive(std.Json) priv struct OcWindow { percent: Option<f64>, @std.Json(rename: "resetsAt") resets_at: Option<str> }
+@derive(std.Json) priv struct OcWindows { rolling: Option<OcWindow>, weekly: Option<OcWindow>, monthly: Option<OcWindow> }
+@derive(std.Json) priv struct OcReply { usage: Option<OcWindows> }
+
+priv fn oc_metric(w: Option<OcWindow>, slot: str) -> usage.Metric fails { Fail } {
+    if w is .Some(x) && x.percent.is_some() && x.resets_at is .Some(at) {
+        let .Some(reset) = unix(at) else { fail .Other("parse OpenCode $slot reset time: ${std.json.encode(at)} is not a date") }
+        return percentage(slot, std.text.ascii_upper_str(slot), x.percent, .Some(reset))
+    }
+    fail .Other("OpenCode $slot usage is missing required fields")
+}
+
+priv fn opencode(key: str, agent: str) -> Reading needs { http.Client } fails { Fail } {
+    let u = get_json<OcReply>("https://opencode.ai/zen/go/v1/usage", key, agent, "OpenCode usage request")?.usage ?? OcWindows { rolling: .None, weekly: .None, monthly: .None }
+    Reading { plan: "Go", metrics: .Some([oc_metric(u.rolling, "session")?, oc_metric(u.weekly, "weekly")?, oc_metric(u.monthly, "monthly")?]) }
+}
+
+@derive(std.Json) priv struct DsBalance { currency: str = "", total_balance: str = "" }
+@derive(std.Json) priv struct DsReply { is_available: Option<bool>, balance_infos: Option<Vec<DsBalance>> }
+
+priv fn deepseek(key: str, agent: str) -> Reading needs { http.Client } fails { Fail } {
+    let r = get_json<DsReply>("https://api.deepseek.com/user/balance", key, agent, "DeepSeek balance request")?
+    if r.is_available.is_none() { fail .Other("DeepSeek balance response is missing required fields") }
+    let .Some(balances) = r.balance_infos else { fail .Other("DeepSeek balance response is missing required fields") }
+    let parts: Vec<str> = []
+    for b in balances {
+        let currency = b.currency.trim()
+        let total = b.total_balance.trim()
+        if !currency.is_empty() && !total.is_empty() { parts.push("$currency $total") }
+    }
+    Reading { plan: if parts.is_empty() { "no balance reported" } else { std.text.join(parts, " | ") } }
+}
+
+@derive(std.Json) priv struct FwPlan { tier: str = "", state: str = "" }
+@derive(std.Json) priv struct FwPlans { @std.Json(rename: "nexusPlans") plans: Vec<FwPlan> = [] }
+@derive(std.Json) priv struct FwUser { name: str = "" }
+@derive(std.Json) priv struct FwUsers { users: Vec<FwUser> = [] }
+@derive(std.Json) priv struct FwWindow { @std.Json(rename: "usedPercent") used: Option<f64>, @std.Json(rename: "endTime") end: str = "" }
+@derive(std.Json) priv struct FwUsage { monthly: Option<FwWindow>, @std.Json(rename: "rollingWindow") rolling: Option<FwWindow> }
+
+priv const FIREWORKS: str = "https://api.fireworks.ai"
+
+pub fn capitalized(word: str) -> str {
+    if word.is_empty() { return "" }
+    let cut: u64 = 1
+    while cut < word.len() && !word.is_char_boundary(cut) { cut += 1 }
+    let head = std.text.ascii_upper_str(word[0..cut].clone())
+    let tail = std.text.ascii_lower_str(word[cut..word.len()].clone())
+    "$head$tail"
+}
+
+priv fn fw_tier(tier: str) -> str {
+    match std.text.ascii_upper_str(tier.trim()) {
+        "PRO" => "Pro"
+        "TEAMS" | "TEAM" => "Team"
+        "ENTERPRISE" => "Enterprise"
+        "" => "Nexus"
+        _ => capitalized(tier.trim())
+    }
+}
+
+priv fn fw_metric(w: FwWindow, slot: str) -> usage.Metric fails { Fail } {
+    if w.used.is_none() || w.end.trim().is_empty() { fail .Other("Fireworks Nexus $slot usage is missing required fields") }
+    let .Some(reset) = unix(w.end) else { fail .Other("parse Fireworks Nexus $slot reset time: ${std.json.encode(w.end)} is not a date") }
+    percentage(slot, std.text.ascii_upper_str(slot), w.used, .Some(reset))
+}
+
+/// Pro and Team seats report a 5-hour and a monthly window. Enterprise only reports its plan.
+priv fn fireworks(key: str, agent: str) -> Reading needs { http.Client } fails { Fail } {
+    let verify = keyed("$FIREWORKS/verifyApiKey", key, agent)?
+    let who = send(verify, "Fireworks key verification")?
+    let account = (who.header("x-fireworks-account-id") ?? "").trim()
+    if account.starts_with("accounts/") { account = account[9..account.len()].clone() }
+    if account.is_empty() { fail .Other("Fireworks key verification returned no account id") }
+    let segment = ""
+    std.url.encode_component(mut segment, account)
+    let base = "$FIREWORKS/v1/accounts/$segment"
+    let plans = get_json<FwPlans>("$base/nexusPlans?pageSize=10", key, agent, "Fireworks Nexus plan request")?.plans
+    let .Some(plan) = plans.find({ p => !p.tier.trim().is_empty() && !p.state.is_empty() && std.text.ascii_upper_str(p.state) != "ENDED" })
+        else { fail .Other("Fireworks account has no active Nexus plan") }
+    let name = fw_tier(plan.tier)
+    if name != "Pro" && name != "Team" { return Reading { plan: name } }
+    let email = (who.header("x-fireworks-developer-email") ?? "").trim()
+    if email.is_empty() { fail .Other("Fireworks Nexus needs a user sign-in key; service-account keys have no plan usage") }
+    let query = ""
+    push_pair(mut query, "filter", "email=${std.json.encode(email)}")
+    push_pair(mut query, "pageSize", "2")
+    let users = get_json<FwUsers>("$base/users?$query", key, agent, "Fireworks Nexus user request")?.users
+    let parent = "accounts/$account/users/"
+    // Keep provider data from steering the follow-up request elsewhere.
+    let .Some(user) = users.find({ u => u.name.starts_with(parent) && u.name.len() > parent.len() && !has_any(u.name[parent.len()..u.name.len()], "/?#") })
+        else { fail .Other("Fireworks Nexus could not find the signed-in user in this account") }
+    let u = get_json<FwUsage>("$FIREWORKS/v1/${user.name.replace(" ", "%20")}/nexusPlanUsage", key, agent, "Fireworks Nexus usage request")?
+    let .Some(monthly) = u.monthly else { fail .Other("Fireworks Nexus usage is missing the monthly window") }
+    let metrics: Vec<usage.Metric> = []
+    if u.rolling is .Some(w) { metrics.push(fw_metric(w, "session")?) }
+    metrics.push(fw_metric(monthly, "monthly")?)
+    Reading { plan: name, metrics: .Some(metrics) }
+}
+
+priv fn has_any(text: str, bytes: str) -> bool {
+    for i in 0..text.len() { for j in 0..bytes.len() { if text.byte(i) == bytes.byte(j) { return true } } }
+    false
+}
+
+@derive(std.Json) priv struct VcWindow { limit: Option<str>, used: Option<str>, resets_at: Option<str> }
+@derive(std.Json) priv struct VcPass { granted: Option<str>, remaining: Option<str>, resets_at: Option<str>, window: Option<VcWindow> }
+@derive(std.Json) priv struct VcReply { token_pass: Option<VcPass> }
+
+priv fn vc_number(value: Option<str>, name: str) -> Option<f64> fails { Fail } {
+    let text = text_or(value).trim()
+    if text.is_empty() { return .None }
+    let n = std.num.parse_f64(text) catch { std.Malformed { .. } => fail .Other("parse Vercel Token Pass $name ${std.json.encode(text)}") }
+    if !(n > -1.0e15 && n < 1.0e15) { fail .Other("parse Vercel Token Pass $name ${std.json.encode(text)}") }
+    .Some(n)
+}
+
+priv fn vc_reset(value: Option<str>, name: str) -> Option<i64> fails { Fail } {
+    let text = text_or(value).trim()
+    if text.is_empty() { return .None }
+    let at = unix(text)
+    if at.is_none() { fail .Other("parse Vercel Token Pass $name: ${std.json.encode(text)} is not a date") }
+    at
+}
+
+/// Token Pass has a 5-hour window worth 20% of the monthly grant. Token Pass Plus has only the month.
+priv fn vercel(key: str, agent: str) -> Reading needs { http.Client } fails { Fail } {
+    let .Some(pass) = get_json<VcReply>("https://ai-gateway.vercel.sh/v1/credits", key, agent, "Vercel Token Pass credits request")?.token_pass
+        else { fail .Other("Vercel account has no active Token Pass") }
+    let .Some(remaining) = vc_number(pass.remaining, "remaining credit")? else { fail .Other("Vercel Token Pass remaining credit is unavailable") }
+    let granted = vc_number(pass.granted, "monthly grant")?
+    if granted is .Some(g) && g <= 0.0 { fail .Other("Vercel Token Pass monthly grant must be positive") }
+    let month_reset = vc_reset(pass.resets_at, "monthly reset time")?
+    let metrics: Vec<usage.Metric> = []
+    let month_limit = granted ?? 0.0
+    if pass.window is .Some(w) {
+        let limit = vc_number(w.limit, "5-hour window limit")? ?? 0.0
+        if limit <= 0.0 { fail .Other("Vercel Token Pass 5-hour window limit is missing or invalid") }
+        let .Some(used) = vc_number(w.used, "5-hour window usage")? else { fail .Other("Vercel Token Pass 5-hour window usage is missing") }
+        metrics.push(percentage("session", "SESSION", .Some(used / limit * 100.0), vc_reset(w.resets_at, "5-hour window reset time")?))
+        if granted.is_none() { month_limit = limit * 5.0 }
+    }
+    if month_limit > 0.0 {
+        metrics.push(percentage("monthly", "MONTHLY", .Some((month_limit - remaining) / month_limit * 100.0), month_reset))
+    } else {
+        let left = text_or(pass.remaining).trim()
+        metrics.push(usage.Metric { kind: "text", slot: "monthly", label: "MONTHLY", text: "$$${left} remaining" })
+    }
+    Reading { plan: if pass.window.is_none() && granted.is_some() { "Token Pass Plus" } else { "Token Pass" }, metrics: .Some(metrics) }
+}

@@ -1,0 +1,50 @@
+namespace usage
+
+priv fn refused(url: str) -> bool { try { let _ = validate_url(url)?; false } catch { Refused { .. } => true } }
+priv fn invite_error(link: str) -> str {
+    try { if parse_invite(link)? is .Some(_) { "accepted" } else { "not an invite" } } catch { Refused { message } => message }
+}
+
+test "only private origins may use plain HTTP" {
+    for ok in ["https://homelab.example.ts.net", "http://100.101.102.103:8787", "http://[fd7a:115c:a1e0::1]:8787", "http://127.0.0.1:8787"] {
+        assert validate_url(ok)? == ok
+    }
+    for bad in ["http://public.example.com", "http://127.attacker.example", "http://100.128.0.1", "https://user:secret@example.com", "https://server/path", "https://server?token=secret", "https://server/#fragment"] {
+        assert refused(bad)
+    }
+}
+
+test "an app link keeps url before code and round-trips" {
+    let link = format_invite("https://cu.tail23234d.ts.net/", "abc+123/XYZ")?
+    assert link == "check-usage://pair?url=https%3A%2F%2Fcu.tail23234d.ts.net&code=abc%2B123%2FXYZ"
+    assert parse_invite(link)? == .Some(Invite { origin: "https://cu.tail23234d.ts.net", code: "abc+123/XYZ" })
+}
+
+test "a web link keeps its port and round-trips" {
+    let link = format_web_invite("https://kube.tail23234d.ts.net:8787/", "xyz789ABC")?
+    assert link == "https://kube.tail23234d.ts.net:8787/pair#code=xyz789ABC"
+    assert parse_invite(link)? == .Some(Invite { origin: "https://kube.tail23234d.ts.net:8787", code: "xyz789ABC" })
+}
+
+test "both link forms are accepted" {
+    let want = Invite { origin: "https://cu.tail23234d.ts.net", code: "abc123" }
+    for link in [
+        "check-usage://pair?url=https%3A%2F%2Fcu.tail23234d.ts.net&code=abc123",
+        "check-usage://pair?code=abc123&url=https%3A%2F%2Fcu.tail23234d.ts.net%2F",
+        "CHECK-USAGE://PAIR?url=https%3A%2F%2Fcu.tail23234d.ts.net&code=abc123",
+        "https://cu.tail23234d.ts.net/pair#code=abc123",
+        "https://cu.tail23234d.ts.net/pair/#code=abc123",
+        "  https://cu.tail23234d.ts.net/pair#code=abc123\n",
+    ] { assert parse_invite(link)? == .Some(want.clone()) }
+}
+
+test "unsafe and incomplete links are refused, and other URLs are not links" {
+    assert invite_error("check-usage://pair?url=http://example.com&code=abc").contains("use HTTPS")
+    assert invite_error("check-usage://pair?url=https://homelab.tailnet.ts.net").contains("missing server URL or code")
+    assert invite_error("http://example.com/pair#code=abc").contains("use HTTPS")
+    assert invite_error("https://homelab.tailnet.ts.net/pair").contains("missing pairing code")
+    assert invite_error("https://example.ts.net/cu/pair#code=abc123").contains("/cu")
+    for other in ["https://cu.tail23234d.ts.net", "https://cu.tail23234d.ts.net/repair#code=abc", "https://cu.tail23234d.ts.net/pair/extra#code=abc"] {
+        assert invite_error(other) == "not an invite"
+    }
+}

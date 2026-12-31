@@ -1,0 +1,160 @@
+/// Commands of a paired device.
+namespace check_usage
+
+/// What the command line calls itself when it asks providers.
+pub const CLI_AGENT: str = "codex-cli/1.0.0"
+
+pub fn connection_flag() -> Flag needs { std.sys.Env } { text_flag("connection-file", usage.default_connection_path(), "device connection file") }
+
+/// Asks on the terminal, or reads the next line of input.
+priv fn next_line(question: str, ask: bool, mut lines: Vec<str>) -> str needs { std.sys.Stdio } {
+    if ask { ask_line("$question: ") }
+    if lines.is_empty() { read_line() ?? "" } else { lines.remove(0) ?? "" }
+}
+
+/// Pairs from a link, or from a server address and a code. `lines` holds input that is already read.
+pub fn connect_from(path: str, address: str, input: str, ask: bool) -> usage.Connection needs { http.Client, std.sys.Fs, std.sys.Stdio } fails { Stop } {
+    let lines: Vec<str> = []
+    for l in input.lines() { lines.push(l.trim()) }
+    let url = address.trim()
+    let code = ""
+    if url.is_empty() {
+        let line = next_line("Paste pairing link (or server URL)", ask, mut lines)
+        if line.is_empty() { fail .Error("server URL or pairing link is required") }
+        if or_stop(try usage.parse_invite(line))? is .Some(i) { url = i.origin; code = i.code } else { url = line }
+    }
+    if code.is_empty() {
+        let line = next_line("Enter one-time pairing code", ask, mut lines)
+        code = if or_stop(try usage.parse_invite(line))? is .Some(i) { i.code } else { line }
+    }
+    let c = or_stop(try usage.pair(url, code))?
+    let _ = or_stop(try usage.fetch_info(c))?
+    usage.save_connection(path, c) catch {
+        std.sys.IoError { path, .. } => fail .Error("cannot save the connection to $path")
+        usage.Refused { message } => fail .Error(message)
+    }
+    c
+}
+
+/// The saved connection. On the server's own machine it is created on first use.
+pub fn client(path: str) -> usage.Connection needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random } fails { Stop } {
+    let saved = try usage.load_connection(path)
+    if saved is .Ok(c) { return c.clone() }
+    let here = path == usage.default_connection_path() && !(std.sys.Fs.exists(path) ?? true)
+    if here { if (try server.load_config(server.default_config_path())) is .Ok(c) { return or_stop(try local_client(c, path))? } }
+    or_stop(move saved)?
+}
+
+/// Registers this machine with its own server.
+pub fn local_client(c: server.Config, path: str) -> usage.Connection needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random } fails { usage.Refused } {
+    let host = (std.sys.Env.hostname() ?? "").trim()
+    let made = server.add_device(c, if host.is_empty() { "local" } else { "local ($host)" }, "write", server.now_seconds())?
+    let out = usage.Connection { url: "http://${c.listen}", token: made.token, server_id: made.server_id }
+    usage.save_connection(path, out) catch { std.sys.IoError { path, .. } => fail server.refused("cannot save the connection to $path"), usage.Refused { message } => fail server.refused(message) }
+    out
+}
+
+pub fn connect_command(args: Vec<str>) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Stop } {
+    let line = "usage: check-usage connect [--url https://server.tailnet.ts.net] [--pair-code-file path|-]"
+    let a = Command {
+        name: "connect", after: line.clone()
+        flags: [connection_flag(), text_flag("url", "", "server HTTPS origin (optional when pasting a pairing link)"), text_flag("pair-code-file", "-", "one-time pairing code or invite link file, or - for stdin")]
+    }.parse(args)?
+    if !a.rest.is_empty() { fail .Usage(line) }
+    let file = a.get("pair-code-file")
+    let input = if file == "-" { "" } else { std.sys.Fs.read_text(file) catch { _ => fail .Error("cannot read pairing code file") } }
+    if file != "-" && input.is_empty() { input = "\n" }
+    say("Connected to ${connect_from(a.get("connection-file"), a.get("url"), input, file == "-" && interactive())?.url}")
+}
+
+/// The flags of a command for paired devices, which only takes `--connection-file`.
+priv fn device_args(name: str, args: Vec<str>) -> Args needs { std.sys.Env, std.sys.Stdio } fails { Stop } {
+    Command { name: name.clone(), flags: [connection_flag()], dashes: "-" }.parse(args)?
+}
+
+/// The saved connection, once its server has answered.
+priv fn live_client(a: Args) -> usage.Connection needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random } fails { Stop } {
+    let c = client(a.get("connection-file"))?
+    let _ = or_stop(try usage.fetch_info(c))?
+    c
+}
+
+@derive(std.Json) priv struct Target { account: str }
+@derive(std.Json) priv struct Renaming { account: str, new_name: str }
+
+pub fn device_accounts_command(args: Vec<str>) needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { Stop } {
+    let a = device_args("accounts", args)?
+    if a.rest.is_empty() { fail .Status(2) }
+    let c = live_client(a)?
+    let n = a.rest.len()
+    match a.at(0) {
+        "list" => {
+            let all = or_stop(try usage.fetch_accounts(c))?
+            for x in mut all { x.auth_type = "server" }
+            print_accounts(all)
+        }
+        "rename" if n == 3 => { let m = or_stop(try usage.call<Renaming, server.Mutation>(c, "accounts.rename", Renaming { account: a.at(1), new_name: a.at(2) }))?; say("${m.action} ${m.account.name}") }
+        "remove" if n == 2 => { let m = or_stop(try usage.call<Target, server.Mutation>(c, "accounts.remove", Target { account: a.at(1) }))?; say("${m.action} ${m.account.name}") }
+        "rename" | "remove" => fail .Status(2)
+        _ => fail .Usage("Manage provider logins on the server with check-usage server accounts; this client synchronizes its account list.")
+    }
+}
+
+pub fn resets_command(args: Vec<str>) needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { Stop } {
+    let a = device_args("resets", args)?
+    if a.rest.len() != 1 { fail .Status(2) }
+    print_resets(or_stop(try usage.fetch_resets(live_client(a)?, a.at(0)))?, server.now_seconds())
+}
+
+/// JSON params from an argument, or from standard input for `-`. Fails with `bad` when they are not one JSON value.
+priv fn json_params(a: Args, bad: Stop) -> str needs { std.sys.Stdio } fails { Stop } {
+    if a.rest.len() < 2 { return "{}" }
+    let raw = if a.at(1) == "-" { read_all_input(1_048_576)? } else { a.at(1) }
+    let _ = std.json.Value.parse(raw) catch { std.json.Bad { .. } => fail bad.clone() }
+    raw
+}
+
+pub fn device_api_command(args: Vec<str>) needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { Stop } {
+    let a = device_args("api", args)?
+    if a.rest.is_empty() || a.rest.len() > 2 { fail .Status(2) }
+    let c = live_client(a)?
+    let given = json_params(a, .Status(2))?
+    let params = std.json.Value.parse(given) catch { std.json.Bad { .. } => fail .Status(2) }
+    let r = or_stop(try usage.call<std.json.Value, std.json.Value>(c, a.at(0), params))?
+    say(server.rpc_ok("1", r.encode()))
+}
+
+/// `server api`: runs methods against this machine's files, once or as a line-by-line service.
+pub fn server_api_command(c: server.Config, args: Vec<str>)
+    needs { http.Client, server.Native, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { Stop } {
+    let line = "usage: check-usage server api [flags] <method|serve> [params-json|-]"
+    let a = Command {
+        name: "api", help_status: 0
+        flags: [text_flag("accounts-file", server.default_accounts_path(), "path to accounts.json"), text_flag("cache-dir", "", "directory for per-account usage snapshots"), whole_flag("timeout", 30, "HTTP timeout in seconds"), switch("pretty", "indent one-shot JSON output")]
+    }.parse(args)?
+    if a.rest.is_empty() || a.rest.len() > 2 { fail .Usage(line) }
+    let v = server.Vault { accounts_file: if a.has("accounts-file") { a.get("accounts-file") } else { c.accounts_file.clone() }, cache_dir: if a.has("cache-dir") { a.get("cache-dir") } else { c.cache_dir.clone() }, agent: CLI_AGENT }
+    provide { server.Logins.Memory, providers.Timed(a.whole("timeout")) } {
+        if a.at(0) == "serve" {
+            if a.rest.len() != 1 { fail .Usage("api serve does not accept one-shot params") }
+            while read_line() is .Some(text) { if !text.is_empty() { if answer_line(v, text) is .Some(reply) { say(reply) } } }
+            return
+        }
+        let params = json_params(a, .Usage("params must be one valid JSON value"))?
+        let done = try server.run_method(v, a.at(0), params)
+        let text = match done { .Ok(x) => server.rpc_ok("1", x), .Err(f) => server.rpc_error("1", f, a.at(0)) }
+        say(if a.on("pretty") { std.json.format_pretty(text) ?? text } else { text })
+        if done.is_err() { fail .Status(1) }
+    }
+}
+
+/// The reply to one line of `server api serve`. A request without an id is a notification and gets none.
+priv fn answer_line(v: server.Vault, text: str) -> Option<str>
+    needs { http.Client, server.Logins, server.Native, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks } {
+    if (try std.json.Value.parse(text)).is_err() { return .Some("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error\"}}") }
+    let r = server.parse_rpc(text, false) catch { std.json.Bad { .. } => return .Some("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"Invalid Request\"}}") }
+    let out = if r.version != "2.0" || r.method.trim().is_empty() { "{\"jsonrpc\":\"2.0\",\"id\":${r.id},\"error\":{\"code\":-32600,\"message\":\"Invalid Request\"}}" } else {
+        match try server.run_method(v, r.method, r.params) { .Ok(x) => server.rpc_ok(r.id, x), .Err(f) => server.rpc_error(r.id, f, r.method) }
+    }
+    if r.id.is_empty() { .None } else { .Some(out) }
+}

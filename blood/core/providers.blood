@@ -1,0 +1,25 @@
+namespace usage
+
+/// Display name of a provider id; an unknown id names itself.
+pub fn provider_name(id: str) -> str {
+    match id {
+        "codex" => "Codex"
+        "claude" => "Claude"
+        "opencode-go" => "OpenCode"
+        "deepseek" => "DeepSeek"
+        "fireworks" => "Fireworks Nexus"
+        "vercel" | "vercel-token-pass" => "Vercel Token Pass"
+        "cursor" => "Cursor"
+        "antigravity" => "Antigravity"
+        _ => id.clone()
+    }
+}
+
+pub fn is_provider(id: str) -> bool { provider_name(id) != id }
+
+pub fn default_plan(id: str) -> str { if id == "opencode-go" { "Go" } else { "-" } }
+
+pub fn supports_resets(id: str) -> bool { id == "codex" || id == "claude" }
+
+/// Providers whose model families share columns under one account header.
+pub fn groups_metrics(id: str) -> bool { id == "antigravity" || id == "cursor" }

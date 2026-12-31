@@ -1,0 +1,153 @@
+/// Files on disk. Names, fields and locks match the Go server, so either can run on the same data.
+namespace server
+
+/// How to read an account through a tool on this machine. Only a local administrator sets this.
+@derive(std.Json, Eq)
+pub struct NativeConfig {
+    pub driver: str = ""
+    @std.Json(omit_empty: true) pub executable: str = ""
+    @std.Json(omit_empty: true) pub args: Vec<str> = []
+    @std.Json(omit_empty: true) pub env: Map<str, str> = Map.new()
+    @std.Json(omit_empty: true) pub timeout_seconds: Option<i64> = .None
+    @std.Json(omit_empty: true) pub refresh_seconds: Option<i64> = .None
+    pub fallback: bool = false
+}
+
+/// Credentials. No `Show`, so they cannot be printed by accident.
+@derive(std.Json, Eq)
+pub struct Auth {
+    @std.Json(omit_empty: true) pub native_cli: Option<NativeConfig> = .None
+    @std.Json(rename: "type") pub kind: str = ""
+    @std.Json(omit_empty: true) pub api_key: str = ""
+    @std.Json(omit_empty: true) pub id_token: str = ""
+    @std.Json(omit_empty: true) pub access_token: str = ""
+    @std.Json(omit_empty: true) pub refresh_token: str = ""
+    @std.Json(omit_empty: true) pub account_id: str = ""
+    @std.Json(omit_empty: true) pub expires_at: Option<i64> = .None
+}
+
+@derive(std.Json, Eq)
+pub struct Saved {
+    pub id: str
+    pub name: str
+    pub provider: str
+    @std.Json(omit_empty: true) pub email: str = ""
+    @std.Json(omit_empty: true) pub plan_type: str = ""
+    pub auth_data: Auth = Auth {}
+}
+
+/// The account without its credentials.
+pub fn Saved.public(a: Saved) -> usage.Account {
+    let plan = if a.plan_type.is_empty() && a.provider == "opencode-go" { "Go" } else { a.plan_type.clone() }
+    usage.Account { id: a.id.clone(), name: a.name.clone(), provider: a.provider.clone(), email: a.email.clone(), plan_type: plan, auth_type: a.auth_data.kind.clone() }
+}
+
+@derive(std.Json) priv struct AccountsFile { accounts: Option<Vec<Saved>> = .None }
+
+/// The last reading of one account, and when it may be asked again.
+@derive(std.Json, Eq)
+pub struct Entry {
+    @std.Json(omit_empty: true) pub native_error: str = ""
+    @std.Json(omit_empty: true) pub source: str = ""
+    @std.Json(omit_empty: true) pub plan_type: str = ""
+    @std.Json(omit_empty: true) pub rate_limit: Option<providers.CodexLimits> = .None
+    @std.Json(omit_empty: true) pub reset_credits: Option<providers.Resets> = .None
+    pub fetched_at: i64 = 0
+    pub reset_fetched_at: i64 = 0
+    @std.Json(omit_empty: true) pub provider_usage: Option<providers.Reading> = .None
+    pub next_fetch_at: i64 = 0
+    /// The part of `next_fetch_at` a provider asked for with a 429. A forced refresh respects only this.
+    pub backoff_until: i64 = 0
+    /// Until when forced refreshes are paid for; see `Entry.spend_force`.
+    pub force_paid_until: i64 = 0
+    pub plan_checked_at: i64 = 0
+}
+
+/// Where a server keeps its data. `spaced` applies the shared server's minimum time between reads.
+@derive(Eq, Show)
+pub struct Vault {
+    pub accounts_file: str
+    pub cache_dir: str
+    pub spaced: bool = false
+    /// The user agent sent to providers.
+    pub agent: str = providers.USER_AGENT
+}
+
+pub fn refused(message: str) -> usage.Refused { usage.Refused { message: message.clone() } }
+
+/// Holds `path.lock` until released. This is the Go server's lock file: `std.sys.Fs.lock_path` would
+/// use another name, and the two programs would then overwrite each other's changes.
+pub fn hold(path: str) -> std.os.Fd needs { std.sys.Fs } fails { usage.Refused } {
+    usage.private_dir(std.path.parent(path) ?? ".") catch { std.sys.IoError { path, .. } => fail refused("cannot create $path") }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$path.lock"), .ReadWriteCreateNoFollow, 0o600) catch { std.sys.IoError { .. } => fail refused("cannot open $path.lock") }
+    let locked = try std.sys.Fs.lock(fd, .Exclusive)
+    if locked is .Err(_) { std.sys.Fs.close_quiet(move fd); fail refused("cannot lock $path") }
+    fd
+}
+
+pub fn release(move fd: std.os.Fd) needs { std.sys.Fs } {
+    std.sys.Fs.lock(fd, .Unlock) ?? ()
+    std.sys.Fs.close_quiet(move fd)
+}
+
+/// Reads JSON, or `.None` when the file does not exist.
+pub fn read_json<T: std.Json>(path: str, what: str) -> Option<T> needs { std.sys.Fs } fails { usage.Refused } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } if kind is .NotFound => return .None
+        std.sys.IoError { .. } | std.Malformed { .. } => fail refused("cannot read $what")
+    }
+    if text.trim().is_empty() { return .None }
+    .Some(usage.from_json<T>(text) catch { std.json.Bad { .. } => fail refused("cannot read $what: the file is damaged") })
+}
+
+pub fn write_json<T: std.Json>(path: str, value: T, what: str) needs { std.sys.Fs } fails { usage.Refused } {
+    usage.save_private(path, usage.pretty(value)) catch { std.sys.IoError { .. } => fail refused("cannot save $what") }
+}
+
+pub fn Vault.load(v: Vault) -> Vec<Saved> needs { std.sys.Fs } fails { usage.Refused } {
+    let .Some(file) = read_json<AccountsFile>(v.accounts_file, "saved accounts")? else { return [] }
+    if file.accounts is .Some(list) { list.clone() } else { [] }
+}
+
+pub fn Vault.save(v: Vault, accounts: Vec<Saved>) needs { std.sys.Fs } fails { usage.Refused } {
+    write_json(v.accounts_file, AccountsFile { accounts: .Some(accounts.clone()) }, "accounts")?
+}
+
+pub fn Vault.cache_path(v: Vault, id: str) -> str { std.path.join(v.cache_dir, "${providers.base64url(id)}.json") }
+
+pub fn Vault.entry(v: Vault, id: str) -> Entry needs { std.sys.Fs } fails { usage.Refused } {
+    read_json<Entry>(v.cache_path(id), "server usage cache")? ?? Entry {}
+}
+
+pub fn Vault.save_entry(v: Vault, id: str, e: Entry) needs { std.sys.Fs } fails { usage.Refused } {
+    write_json(v.cache_path(id), e, "server usage cache")?
+}
+
+pub fn Vault.forget(v: Vault, id: str) needs { std.sys.Fs } fails { usage.Refused } {
+    std.sys.Fs.remove(v.cache_path(id)) catch {
+        std.sys.IoError { kind, .. } if kind is .NotFound => ()
+        std.sys.IoError { .. } => fail refused("cannot remove cached usage")
+    }
+}
+
+pub fn same(a: str, b: str) -> bool { std.text.ascii_lower_str(a.trim()) == std.text.ascii_lower_str(b.trim()) }
+
+/// Finds one account by ID, name or email.
+pub fn find_account(accounts: Vec<Saved>, target: str) -> u64 fails { usage.Refused } {
+    let t = target.trim()
+    if t.is_empty() { fail refused("account target cannot be empty") }
+    let found: Vec<u64> = []
+    for i in 0..accounts.len() {
+        let a = accounts[i].clone()
+        if a.id == t || same(a.name, t) || (!a.email.is_empty() && same(a.email, t)) { found.push(i) }
+    }
+    if found.is_empty() { fail refused("account not found: $t") }
+    if found.len() > 1 { fail refused("multiple accounts match ${usage.quoted(t)}; use account ID") }
+    found[0]
+}
+
+pub fn now_seconds() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000_000 }
+
+pub fn random_hex(bytes: u64) -> str needs { std.sys.Random } fails { usage.Refused } {
+    std.enc.hex_str(providers.random_bytes(bytes) catch { f => fail refused(f.message()) })
+}

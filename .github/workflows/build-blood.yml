@@ -1,0 +1,108 @@
+name: Build Blood CLI
+
+# Tests the Blood rewrite and packages it. Releases still come from release.yml.
+
+on:
+  # The rewrite lives on its own branch for now, so every branch that changes it is tested.
+  push:
+    paths: ["blood/**", ".github/workflows/build-blood.yml"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version to build in (for example, v21)
+        default: dev
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Blood targets AVX2 and Apple M1 unless told otherwise. Homelab machines are often older.
+  BLOOD_CPU: generic
+
+jobs:
+  build:
+    name: ${{ matrix.archive }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Ubuntu 22.04 keeps the required glibc at 2.35 or older.
+          - { runner: ubuntu-22.04, target: linux-x64, archive: check-usage-linux-amd64 }
+          - { runner: ubuntu-22.04, target: linux-arm64, archive: check-usage-linux-arm64 }
+          - { runner: macos-15, target: macos-arm64, archive: check-usage-macos-arm64 }
+    defaults:
+      run:
+        shell: bash
+        working-directory: blood
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install Clang 19
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/llvm.asc > /dev/null
+          echo "deb http://apt.llvm.org/jammy/ llvm-toolchain-jammy-19 main" | sudo tee /etc/apt/sources.list.d/llvm.list
+          sudo apt-get update
+          sudo apt-get install -y clang-19 lld-19
+          echo /usr/lib/llvm-19/bin >> "$GITHUB_PATH"
+
+      - name: Install the arm64 cross toolchain
+        if: matrix.target == 'linux-arm64'
+        run: sudo apt-get install -y gcc-aarch64-linux-gnu qemu-user
+
+      - name: Set up Blood
+        uses: anomalyco/blood/.github/actions/setup-blood@c3b7430d145ebedb7248e0b92a86780d14c8c211 # v0.0.28
+        with:
+          working-directory: blood
+
+      - name: Test
+        if: matrix.target != 'linux-arm64'
+        run: |
+          blood check --all-errors
+          blood test
+
+      - name: Build and package
+        env:
+          VERSION: ${{ inputs.version || 'dev' }}
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^[A-Za-z0-9._-]+$ ]]
+          perl -pi -e 's/(VERSION: str = )"dev"/$1"$ENV{VERSION}"/; s/(COMMIT: str = )""/$1"$ENV{GITHUB_SHA}"/' cli/version.blood
+          mkdir -p stage dist
+          blood build check_usage.main --target "${{ matrix.target }}" -o stage/check-usage
+          ln -s check-usage stage/cu
+          tar -C stage -czf "dist/${{ matrix.archive }}.tar.gz" check-usage cu
+
+      - name: Run the packaged program
+        run: |
+          set -euo pipefail
+          mkdir run && tar -C run -xzf "dist/${{ matrix.archive }}.tar.gz"
+          if [[ "${{ matrix.target }}" == "linux-arm64" ]]; then
+            qemu-aarch64 -cpu cortex-a72 -L /usr/aarch64-linux-gnu run/check-usage version
+          else
+            run/cu version
+          fi
+
+      - name: Check the required glibc
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          newest=$(llvm-objdump -T stage/check-usage | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1)
+          echo "Needs $newest"
+          [[ "$(printf '%s\nGLIBC_2.35\n' "$newest" | sort -V | tail -1)" == GLIBC_2.35 ]]
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.archive }}
+          path: blood/dist/*
+          if-no-files-found: error

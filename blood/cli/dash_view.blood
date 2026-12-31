@@ -1,0 +1,666 @@
+/// Draws the terminal dashboard. Every screen line is built as styled spans of a known width.
+namespace check_usage
+
+pub const MIN_COLS: u16 = 102
+pub const MIN_ROWS: u16 = 12
+priv const MAX_WIDTH: u64 = 120
+priv const FRAMES: [str; 6] = ["◜", "◠", "◝", "◞", "◡", "◟"]
+
+@derive(Copy)
+pub struct Inks {
+    pub accent: ui.tokens.PackedColor
+    pub text: ui.tokens.PackedColor
+    pub muted: ui.tokens.PackedColor
+    pub border: ui.tokens.PackedColor
+    pub track: ui.tokens.PackedColor
+    pub blocked: ui.tokens.PackedColor
+    pub scoped: ui.tokens.PackedColor
+    pub error: ui.tokens.PackedColor
+    pub good: ui.tokens.PackedColor
+    pub warning: ui.tokens.PackedColor
+    pub bad: ui.tokens.PackedColor
+    pub tile: ui.tokens.PackedColor
+    pub blocked_text: ui.tokens.PackedColor
+    /// Darker or lighter counterparts of good, warning and bad that carry text, in two shades.
+    pub fills: [ui.tokens.PackedColor; 6]
+}
+
+priv fn shade(dark: bool, d: u32, l: u32) -> ui.tokens.PackedColor { ui.tokens.PackedColor.hex(if dark { d } else { l }) }
+
+pub fn inks(mode: ui.tokens.Theme, palette: str) -> Inks {
+    let dark = mode is .Dark
+    let accent = shade(dark, 0x63D8C5, 0x087F72)
+    let text = shade(dark, 0xE7EAF0, 0x20242C)
+    let red = shade(dark, 0xFF7585, 0xB42335)
+    let (good, warning, bad) = match palette {
+        "colorblind" => (shade(dark, 0x6CB6FF, 0x1769AA), shade(dark, 0xFFB86B, 0xB54708), shade(dark, 0xF18ACB, 0xA53A87))
+        "monochrome" => (accent, accent, accent)
+        _ => (shade(dark, 0x6DDBA2, 0x16824F), shade(dark, 0xF3B45A, 0xA15C00), red)
+    }
+    let fills: [ui.tokens.PackedColor; 6] = match palette {
+        "colorblind" => [shade(dark, 0x1B4A73, 0xB5D8F5), shade(dark, 0x6B4418, 0xFBD0AB), shade(dark, 0x6E2F5B, 0xF0C3E3), shade(dark, 0x163D5F, 0xCDE4F8), shade(dark, 0x573813, 0xFCDEC5), shade(dark, 0x5A274B, 0xF5D6EC)]
+        "monochrome" => { let a = shade(dark, 0x1C534B, 0xB2E0DA); let b = shade(dark, 0x17443E, 0xCBEAE6); [a, a, a, b, b, b] }
+        _ => [shade(dark, 0x1E5A42, 0xA8E0C2), shade(dark, 0x6A4A17, 0xF5D49A), shade(dark, 0x702B37, 0xF4B7BE), shade(dark, 0x184A37, 0xC3EAD4), shade(dark, 0x563D15, 0xF9E3BB), shade(dark, 0x5B252F, 0xF8CDD2)]
+    }
+    Inks {
+        tile: shade(dark, 0x1A1F28, 0xECEFF3), blocked_text: shade(dark, 0xA65A5A, 0x7A2323), fills
+        accent, text, muted: shade(dark, 0x7F8794, 0x68707D), border: shade(dark, 0x333A46, 0xCFD5DD), track: shade(dark, 0x303743, 0xDDE2E8)
+        blocked: shade(dark, 0x6B1F1F, 0x7A2323), scoped: if palette == "monochrome" { text } else { shade(dark, 0xB392F0, 0x6F42C1) }
+        error: red, good, warning, bad
+    }
+}
+
+pub struct Span { pub text: str, pub style: tui.Style, pub hit: Option<Msg> = .None }
+
+/// One screen line. `hit` is sent when any part of it is clicked.
+pub struct Line { pub spans: Vec<Span> = [], pub width: u64 = 0, pub hit: Option<Msg> = .None }
+
+pub fn fg(c: ui.tokens.PackedColor) -> tui.Style { tui.Style { foreground: c } }
+pub fn strong(c: ui.tokens.PackedColor) -> tui.Style { tui.Style { foreground: c, bold: true } }
+
+pub fn Line.put(mut l: Line, text: str, style: tui.Style) {
+    if text.is_empty() { return }
+    let clean = terminal.sanitize(text)
+    l.width += clean.str_width()
+    l.spans.push(Span { text: clean, style })
+}
+
+pub fn Line.pad(mut l: Line, to: u64) { if to > l.width { l.put(" ".repeat(to - l.width), tui.Style {}) } }
+
+/// Text cut or filled to exactly `width` cells.
+pub fn Line.cell(mut l: Line, text: str, width: u64, style: tui.Style) {
+    let end = l.width + width
+    l.put(ui.tokens.fit(terminal.sanitize(text), width, .Right), style)
+    l.pad(end)
+}
+
+/// Adds another line's spans, filled to `width` cells.
+priv fn Line.join(mut l: Line, move part: Line, width: u64) {
+    let end = l.width + width
+    l.width += part.width
+    for s in move part.spans { l.spans.push(s) }
+    l.pad(end)
+}
+
+priv fn one(text: str, style: tui.Style) -> Line { let l = Line {}; l.put(text, style); l }
+
+pub fn rounded(v: f64) -> i64 { (v + 0.5).to_i64() }
+
+/// How much of a width a percentage fills: at least one cell for anything above zero.
+pub fn filled_cells(percent: f64, width: u64) -> u64 {
+    let n = rounded(percent / 100.0 * width.to_f64()).to_u64()
+    std.num.min(width, if percent > 0.0 && n == 0 { 1 } else { n })
+}
+
+/// Percent, bar and countdown in the chosen order, no wider than `width`.
+pub fn bar(used: f64, reset: str, width: u64, s: usage.Settings, stale: bool, blocked: bool, k: Inks) -> Line {
+    let u = usage.percent(used)
+    let shown = if s.usage_display == "remaining" { 100.0 - u } else { u }
+    let color = if blocked { k.blocked } else if stale { k.warning } else if u >= 65.0 { k.bad } else if u >= 50.0 { k.warning } else { k.good }
+    let style = tui.Style { foreground: color, strike: blocked, dim: blocked }
+    let number = if s.show_percent { "${usage.whole(shown)}%" } else { "" }
+    let left = if s.show_reset { reset.clone() } else { "" }
+    let parts: u64 = (if number.is_empty() { 0 } else { 1 }) + (if left.is_empty() { 0 } else { 1 }) + (if s.show_bar { 1 } else { 0 })
+    let fixed = number.str_width() + left.str_width() + (if parts > 0 { parts - 1 } else { 0 })
+    let track = if width > fixed { width - fixed } else { 0u64 }
+    let l = Line {}
+    for token in s.bar_order.split("_") {
+        let piece = Line {}
+        match token {
+            "percent" => piece.put(number, style)
+            "reset" => piece.put(left, if blocked { style } else { fg(k.muted) })
+            _ => if s.show_bar && track > 0 {
+                let fill = filled_cells(shown, track)
+                let rest = if blocked { style } else { fg(k.track) }
+                if s.bar_fill == "right" { piece.put("─".repeat(track - fill), rest); piece.put("━".repeat(fill), style) }
+                else { piece.put("━".repeat(fill), style); piece.put("─".repeat(track - fill), rest) }
+            }
+        }
+        if piece.spans.is_empty() { continue }
+        if l.width > 0 { l.put(" ", tui.Style {}) }
+        let w = piece.width
+        l.join(piece, w)
+    }
+    l
+}
+
+priv fn slot_line(row: usage.Row, m: Option<usage.Metric>, grouped: bool, width: u64, s: usage.Settings, now: i64, k: Inks) -> Line {
+    let .Some(x) = m else { return one("-", fg(k.muted)) }
+    let l = Line {}
+    if !x.scope.is_empty() && !grouped { l.put("✦ ", strong(k.scoped)) }
+    let room = width - l.width
+    let part = if x.used_percent is .Some(used) {
+        let reset = if s.compact_mode && x.reset_at is .Some(at) { usage.countdown(at, now) } else { "" }
+        bar(used, reset, room, s, row.stale, usage.is_blocked(row, x), k)
+    } else { one(ui.tokens.fit(if x.text.is_empty() { "-" } else { x.text }, room, .Right), fg(k.muted)) }
+    let w = part.width
+    l.join(part, w)
+    l
+}
+
+/// Reset time under a bar: the date gives way when the column is narrow.
+priv fn reset_line(m: Option<usage.Metric>, grouped: bool, width: u64, now: i64) -> str needs { std.sys.Clock } {
+    let .Some(x) = m else { return "" }
+    let left = if x.reset_at is .Some(at) { usage.countdown(at, now) } else { "" }
+    if !x.scope.is_empty() && !grouped { return if left.is_empty() { x.scope } else { "${x.scope} · $left" } }
+    let .Some(at) = x.reset_at else { return "" }
+    for form in ["%b %e %H:%M", "%b %e"] {
+        let full = "$left · ${local_text(at, form)}"
+        if full.str_width() <= width { return full }
+    }
+    left
+}
+
+priv fn reset_count(row: usage.Row, s: usage.Settings, now: i64, k: Inks) -> Line {
+    if !row.supports_resets { return one("-", fg(k.muted)) }
+    let .Some(n) = row.resets else { return if row.unavailable { one("unavailable", fg(k.bad)) } else { one("-", fg(k.muted)) } }
+    let l = one(std.text.show(n), strong(if n == 0 { k.bad } else if row.stale { k.warning } else { k.good }))
+    if s.compact_mode && s.show_reset && row.resets_expire_at is .Some(at) { l.put(" ${usage.countdown(at, now)}", fg(k.muted)) }
+    l
+}
+
+priv fn mark(mut l: Line, chosen: bool, quiet: bool, k: Inks) -> tui.Style {
+    let style = if !chosen { fg(k.text) } else if quiet { strong(k.muted) } else { strong(k.accent) }
+    l.put(if chosen { "› " } else { "  " }, style)
+    style
+}
+
+/// All lines of one account.
+priv fn account_lines(d: Dash, at: u64, width: u64, k: Inks) -> Vec<Line> needs { std.sys.Clock } {
+    let row = d.rows[at].clone()
+    let s = d.settings.clone()
+    let now = d.now()
+    let name_w = std.num.clamp(width / 7, 16u64, 22u64)
+    let each = (width - name_w - 11 - 10 - 10 - 8) / 3
+    let chosen = at == d.cursors[0]
+    let grouped = usage.has_groups(row)
+    let parts = usage.metric_rows(row)
+    let out: Vec<Line> = []
+    if grouped {
+        let l = Line {}
+        let style = mark(mut l, chosen, d.on_tabs, k)
+        l.cell(if row.stale { "${row.name} (Stale)" } else { row.name }, name_w, style)
+        l.put(" ", tui.Style {})
+        l.cell(row.provider, 11, fg(k.muted))
+        l.put(" ", tui.Style {})
+        l.cell(row.plan, 10, fg(k.muted))
+        out.push(l)
+    }
+    for i in 0..parts.len() {
+        let l = Line {}
+        let first = i == 0 && !grouped
+        let style = mark(mut l, chosen && first, d.on_tabs, k)
+        if grouped {
+            let n = Line {}
+            n.put(if i + 1 == parts.len() { "└ " } else { "├ " }, fg(k.muted))
+            n.put("✦ ", strong(k.scoped))
+            n.put(ui.tokens.fit(parts[i][0].scope, name_w - 4, .Right), fg(k.text))
+            l.join(n, name_w)
+        } else if first && row.stale {
+            let n = one(ui.tokens.fit(row.name, name_w - 8, .Right), style)
+            n.put(" (Stale)", fg(k.warning))
+            l.join(n, name_w)
+        } else { l.cell(if first { row.name } else { "" }, name_w, style) }
+        l.put(" ", tui.Style {})
+        l.cell(if first { row.provider } else { "" }, 11, fg(k.muted))
+        l.put(" ", tui.Style {})
+        l.cell(if first { row.plan } else { "" }, 10, fg(k.muted))
+        l.put(" ", tui.Style {})
+        let sub = Line {}
+        sub.pad(l.width)
+        for slot in usage.SLOTS {
+            let m = usage.metric_for(parts[i], slot)
+            if row.unavailable && slot == .Session { l.cell("unavailable", each, fg(k.error)) }
+            else { l.join(slot_line(row, m, grouped, each, s, now, k), each) }
+            l.put(" ", tui.Style {})
+            sub.cell(reset_line(m, grouped, each, now), each, fg(k.muted))
+            sub.put(" ", tui.Style {})
+        }
+        if !grouped { l.join(reset_count(row, s, now, k), 10) } else { l.cell("-", 10, fg(k.muted)) }
+        out.push(l)
+        if s.compact_mode { continue }
+        if !grouped && row.supports_resets && row.resets_expire_at is .Some(end) {
+            let left = usage.countdown(end, now)
+            let full = "$left · ${local_text(end, "%b %e")}"
+            sub.put(if sub.width + full.str_width() <= width { full } else { left }, fg(k.muted))
+        }
+        out.push(sub)
+    }
+    for l in mut out { l.hit = .Some(.Pick(at)) }
+    out
+}
+
+/// First and last+1 item that fit `room` lines while keeping `chosen` on screen.
+pub fn visible(heights: Vec<u64>, chosen: u64, room: u64) -> (u64, u64) {
+    if heights.is_empty() { return (0u64, 0u64) }
+    let start = std.num.min(chosen, heights.len() - 1)
+    let end = start + 1
+    let used = heights[start]
+    while start > 0 && used + heights[start - 1] <= room { start -= 1; used += heights[start] }
+    while end < heights.len() && used + heights[end] <= room { used += heights[end]; end += 1 }
+    (start, end)
+}
+
+/// `room` items of `total` with the chosen one in the middle.
+priv fn around(total: u64, chosen: u64, room: u64) -> (u64, u64) {
+    let n = std.num.max(1u64, room)
+    if total <= n { return (0u64, total) }
+    let start = std.num.min(less_than(chosen, n / 2), total - n)
+    (start, start + n)
+}
+
+priv fn note_style(note: str, k: Inks) -> tui.Style {
+    let low = std.text.ascii_lower_str(note)
+    if low.contains("couldn’t") || low.contains("failed") || low.contains("again") { strong(k.error) } else { strong(k.accent) }
+}
+
+priv fn blank(mut out: Vec<Line>) { out.push(Line {}) }
+
+priv fn showing(mut out: Vec<Line>, start: u64, end: u64, total: u64, k: Inks) {
+    if start > 0 || end < total { out.push(one("  showing ${start + 1}–$end of $total", fg(k.muted))) }
+}
+
+/// Puts a rounded frame around some lines.
+priv fn framed(mut out: Vec<Line>, inner: Vec<Line>, width: u64, k: Inks) {
+    out.push(one("╭${"─".repeat(width - 2)}╮", fg(k.border)))
+    for i in inner {
+        let l = one("│ ", fg(k.border))
+        for x in i.spans { l.put(x.text, x.style) }
+        l.pad(width - 2)
+        l.put(" │", fg(k.border))
+        out.push(l)
+    }
+    out.push(one("╰${"─".repeat(width - 2)}╯", fg(k.border)))
+}
+
+priv fn list_lines(d: Dash, width: u64, room: u64, k: Inks) -> Vec<Line> needs { std.sys.Clock } {
+    let out: Vec<Line> = []
+    let head = Line {}
+    let name_w = std.num.clamp(width / 7, 16u64, 22u64)
+    let each = (width - name_w - 11 - 10 - 10 - 8) / 3
+    head.pad(2)
+    let title = strong(k.muted)
+    head.cell("ACCOUNT", name_w + 1, title)
+    head.cell("PROVIDER", 12, title)
+    head.cell("PLAN", 11, title)
+    for slot in usage.SLOTS { head.cell(slot.label(), each + 1, title) }
+    head.cell("RESETS", 10, title)
+    out.push(head)
+    blank(mut out)
+    let blocks: Vec<Vec<Line>> = []
+    let heights: Vec<u64> = []
+    let total: u64 = 0
+    for i in 0..d.rows.len() { let b = account_lines(d, i, width, k); heights.push(b.len()); total += b.len(); blocks.push(b) }
+    let below: u64 = if d.editing { if d.notice.is_empty() { 8 } else { 10 } } else if d.notice.is_empty() { 0 } else { 2 }
+    let list = if room > 4 + below { room - 4 - below } else { 1u64 }
+    if total > list && list > 1 { list -= 1 }
+    let (start, end) = visible(heights, d.cursors[0], list)
+    let at: u64 = 0
+    for b in move blocks { if at >= start && at < end { for l in move b { out.push(l) } }; at += 1 }
+    showing(mut out, start, end, d.rows.len(), k)
+    out
+}
+
+priv fn usage_tab(d: Dash, width: u64, room: u64, k: Inks) -> Vec<Line> needs { std.sys.Clock } {
+    let out: Vec<Line> = []
+    blank(mut out)
+    if d.rows.is_empty() {
+        let inner: Vec<Line> = [one("No accounts yet", strong(k.text)), one("Press a to choose a provider.", fg(k.muted))]
+        if !d.notice.is_empty() { blank(mut inner); for l in wrapped(d.notice, width - 6) { inner.push(one(l, fg(k.muted))) } }
+        framed(mut out, inner, width - 2, k)
+        for l in mut out { l.hit = .Some(.AskAdd) }
+        return out
+    }
+    if d.grid(k) is .Some(g) {
+        out = []
+        for l in move g.lines { out.push(l) }
+    } else { for l in move list_lines(d, width, room, k) { out.push(l) } }
+    if d.editing {
+        blank(mut out)
+        let inner: Vec<Line> = [one("Rename account", strong(k.text)), Line {}]
+        let l = one("> ", strong(k.accent))
+        let text = d.editor.text()
+        let caret = d.editor.caret()
+        l.put(text[0..caret].clone(), tui.Style {})
+        l.put("█", tui.Style {})
+        l.put(text[caret..text.len()].clone(), tui.Style {})
+        // A name longer than the frame keeps its end in view.
+        while l.width > width - 6 && l.spans[1].text.len() > 0 {
+            let n: u64 = 1
+            while n < l.spans[1].text.len() && (l.spans[1].text.byte(n) & 0xC0) == 0x80 { n += 1 }
+            let rest = l.spans[1].text[n..l.spans[1].text.len()].clone()
+            l.width = l.width - l.spans[1].text.str_width() + rest.str_width()
+            l.spans[1].text = rest
+        }
+        inner.push(l)
+        blank(mut inner)
+        if !d.notice.is_empty() { inner.push(one(d.notice, note_style(d.notice, k))); blank(mut inner) }
+        inner.push(one("Enter save · Esc cancel", fg(k.muted)))
+        framed(mut out, inner, width - 2, k)
+    } else if !d.notice.is_empty() {
+        blank(mut out)
+        out.push(one(ui.tokens.fit(d.notice, width, .Right), note_style(d.notice, k)))
+    }
+    out
+}
+
+/// Breaks text at spaces into lines of at most `width` cells.
+priv fn wrapped(text: str, width: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let line = ""
+    for w in text.split(" ") {
+        if !line.is_empty() && line.str_width() + 1 + w.str_width() > width { out.push(line.clone()); line = "" }
+        if !line.is_empty() { line.push(" ") }
+        line.push(w)
+    }
+    out.push(line)
+    out
+}
+
+priv fn day(d: Dash, text: str) -> str needs { std.sys.Clock } { if providers.unix(text) is .Some(at) { long_date(at, zone_at(d.zones, at)) } else { "-" } }
+
+priv fn credit_lines(d: Dash, width: u64, room: u64, k: Inks) -> Vec<Line> needs { std.sys.Clock } {
+    let out: Vec<Line> = []
+    let .Some(row) = d.reset_row() else { return out }
+    out.push(one(ui.tokens.fit(row.name, width, .Right), strong(k.text)))
+    out.push(one(row.provider, fg(k.muted)))
+    blank(mut out)
+    let loading = d.resets_loading == row.id
+    let found = d.credits()
+    if loading {
+        let l = one(frame(d), strong(k.accent))
+        l.put(if found.is_none() { "  Loading banked resets…" } else { "  Refreshing cached resets…" }, tui.Style {})
+        out.push(l)
+        blank(mut out)
+        if found.is_none() { return out }
+    }
+    if !d.resets_error.is_empty() {
+        out.push(one(if found.is_none() { "Couldn’t load banked resets" } else { "Refresh failed · showing cache" }, strong(k.error)))
+        if found.is_none() { out.push(one(ui.tokens.fit(d.resets_error, width, .Right), fg(k.muted))); return out }
+        blank(mut out)
+    }
+    let .Some(c) = found else {
+        out.push(one("No cached resets.", fg(k.muted)))
+        out.push(one("Press Enter or → to load.", fg(k.muted)))
+        return out
+    }
+    let l = one("${c.available_count} available", strong(if c.available_count == 0 { k.bad } else { k.good }))
+    if c.total_earned_count is .Some(n) { l.put(" · $n earned", fg(k.muted)) }
+    out.push(l)
+    blank(mut out)
+    if c.credits.is_empty() { out.push(one("No banked resets found.", fg(k.muted))); return out }
+    let (start, end) = around(c.credits.len(), d.credit, (less_than(room, out.len()) + 1) / 3)
+    for i in start..end {
+        let x = c.credits[i].clone()
+        let head = Line {}
+        let style = mark(mut head, i == d.credit, d.on_tabs || !d.on_credits, k)
+        head.put(ui.tokens.fit(if x.title.is_empty() { "-" } else { x.title }, width - 20, .Right), style)
+        let status = if x.status.is_empty() { "unknown" } else { x.status }
+        head.put("  $status", fg(if status == "available" { k.good } else if status == "unknown" { k.warning } else { k.bad }))
+        head.hit = .Some(.PickCredit(i))
+        out.push(head)
+        let left = if providers.unix(x.expires_at) is .Some(at) { " (${hours_left(at, d.now())} remaining)" } else { "" }
+        let when = one(ui.tokens.fit("  gained ${day(d, x.granted_at)} · expires ${day(d, x.expires_at)}$left", width - 2, .Right), fg(k.muted))
+        when.hit = .Some(.PickCredit(i))
+        out.push(when)
+        blank(mut out)
+    }
+    if !d.notice.is_empty() { out.push(one(ui.tokens.fit(d.notice, width, .Right), note_style(d.notice, k))) }
+    out
+}
+
+priv fn resets_tab(d: Dash, width: u64, room: u64, k: Inks) -> Vec<Line> needs { std.sys.Clock } {
+    let out: Vec<Line> = []
+    blank(mut out)
+    let accounts = d.reset_rows()
+    if accounts.is_empty() {
+        framed(mut out, [one("No reset-capable accounts", strong(k.text)), one("Banked resets are available only for providers that support them.", fg(k.muted))], width - 2, k)
+        return out
+    }
+    let side_w: u64 = 24
+    let side: Vec<Line> = []
+    side.push(one("Accounts", strong(k.text)))
+    blank(mut side)
+    let (start, end) = around(accounts.len(), d.cursors[1], less_than(room, 2) / (if d.settings.compact_mode { 1u64 } else { 3 }))
+    for i in start..end {
+        let l = Line { hit: .Some(.Pick(i)) }
+        let style = mark(mut l, i == d.cursors[1], d.on_tabs || d.on_credits, k)
+        l.put(if d.settings.compact_mode { accounts[i].name } else { ui.tokens.fit(accounts[i].name, side_w - 2, .Right) }, style)
+        if d.settings.compact_mode {
+            l.put(" · ${accounts[i].provider}", fg(k.muted))
+            side.push((move l).clipped(side_w))
+            continue
+        }
+        side.push(l)
+        let p = one("  ${accounts[i].provider}", fg(k.muted))
+        p.hit = .Some(.Pick(i))
+        side.push(p)
+        blank(mut side)
+    }
+    let main = credit_lines(d, width - side_w - 2, room - 1, k)
+    for i in 0..std.num.max(side.len(), main.len()) {
+        let l = Line {}
+        let right = Line {}
+        if i < main.len() { for x in main[i].spans { right.put(x.text, x.style) }; right.hit = main[i].hit.clone() }
+        if i < side.len() { for x in side[i].spans { l.spans.push(Span { text: x.text.clone(), style: x.style, hit: side[i].hit.clone() }) }; l.width = side[i].width }
+        l.pad(side_w)
+        l.put("│ ", fg(k.border))
+        for x in right.spans { l.spans.push(Span { text: x.text.clone(), style: x.style, hit: right.hit.clone() }) }
+        l.width += right.width
+        out.push(l)
+    }
+    out
+}
+
+priv fn tall(a: u64, b: u64) -> u64 {
+    let lab: u64 = if a > usage.LAB_START || b <= usage.LAB_START { 0 } else if a == usage.LAB_START { 1 } else { 2 }
+    2 * (b - a) + lab
+}
+
+/// The settings around the chosen one that fit. The lab heading takes a row, and a blank one above it.
+pub fn settings_range(chosen: u64, room: u64) -> (u64, u64) {
+    let start = chosen
+    let end = chosen + 1
+    let grown = true
+    while grown {
+        grown = false
+        if end < usage.SETTING_COUNT && tall(start, end + 1) <= room { end += 1; grown = true }
+        if start > 0 && tall(start - 1, end) <= room { start -= 1; grown = true }
+    }
+    (start, end)
+}
+
+priv fn settings_tab(d: Dash, width: u64, room: u64, k: Inks) -> Vec<Line> {
+    let out: Vec<Line> = []
+    blank(mut out)
+    let (start, end) = settings_range(d.cursors[2], if room > 4 { room - 4 } else { 2u64 })
+    for i in start..end {
+        if i == usage.LAB_START {
+            if i > start { blank(mut out) }
+            let lab = one("  LAB", strong(k.muted))
+            lab.put("  Experimental and off by default. May change or go away.", fg(k.muted))
+            out.push(lab)
+        }
+        let (label, value, about) = d.settings.describe(i)
+        let l = Line {}
+        let chosen = i == d.cursors[2]
+        let style = mark(mut l, chosen, d.on_tabs, k)
+        l.put(label, if chosen { style } else { strong(k.text) })
+        l.pad(width - value.str_width() - 4)
+        // The arrows and the half of the value next to them change it by click.
+        let half = (value.len() + 1) / 2
+        while half > 0 && half < value.len() && (value.byte(half) & 0xC0) == 0x80 { half -= 1 }
+        l.spans.push(Span { text: "‹ ${value[0..half]}", style: strong(k.accent), hit: .Some(.Change { item: i, by: -1 }) })
+        l.spans.push(Span { text: "${value[half..value.len()]} ›", style: strong(k.accent), hit: .Some(.Change { item: i, by: 1 }) })
+        l.width = width
+        // Anywhere else on the setting goes back one value.
+        l.hit = .Some(.Change { item: i, by: -1 })
+        out.push(l)
+        let below = one("  $about", fg(k.muted))
+        // Below the right half of the value it goes forward, like the value itself.
+        let forward = value[half..value.len()].str_width() + 2
+        below.pad(width - forward)
+        below.spans.push(Span { text: " ".repeat(forward), style: tui.Style {}, hit: .Some(.Change { item: i, by: 1 }) })
+        below.width = width
+        below.hit = .Some(.Change { item: i, by: -1 })
+        out.push(below)
+    }
+    showing(mut out, start, end, usage.SETTING_COUNT, k)
+    if !d.notice.is_empty() { out.push(one(ui.tokens.fit(d.notice, width, .Right), note_style(d.notice, k))) }
+    out
+}
+
+priv fn help_lines(width: u64, k: Inks) -> Vec<Line> {
+    let out: Vec<Line> = []
+    out.push(one("Keyboard shortcuts", strong(k.text)))
+    blank(mut out)
+    for (key, what) in [
+        ("tab", "Focus the tab row"), ("←/→", "Switch the focused tab"), ("↑/k  ↓/j", "Move selection, or scroll tiles and cards"), ("enter", "Select or activate")
+        ("a", "Add an account (list only)"), ("x", "Reauthenticate selected account (list only)"), ("e", "Rename selected account (list only)"), ("d", "Remove selected account (list only)"), ("v", "Switch between the list and the lab views turned on in Settings")
+        ("r", "Refresh every account now"), ("? / esc", "Close this help"), ("q", "Quit")
+    ] {
+        let l = Line {}
+        l.cell(key, 18, strong(k.accent))
+        l.put(what, tui.Style {})
+        out.push(l)
+    }
+    blank(mut out)
+    let l = Line {}
+    l.cell("✦", 18, strong(k.scoped))
+    l.put("Provider-specific limit shown in a shared column; its name is below", tui.Style {})
+    out.push(l)
+    let all: Vec<Line> = [Line {}]
+    framed(mut all, out, width - 2, k)
+    all
+}
+
+priv fn frame(d: Dash) -> str { FRAMES[(d.clock_ms / 90 % 6).to_u64()].clone() }
+
+priv fn header(d: Dash, width: u64, k: Inks) -> Vec<Line> needs { std.sys.Clock } {
+    let top = one("AI ", strong(k.text))
+    top.put("USAGE", strong(k.accent))
+    let status = if d.loading { "${frame(d)} refreshing" } else if d.updated_at > 0 { "updated ${local_text(d.updated_at, "%H:%M:%S")}" } else { "" }
+    top.pad(width - status.str_width())
+    top.put(status, if d.loading { strong(k.accent) } else { fg(k.muted) })
+    let tabs = Line {}
+    for t in TABS {
+        let chosen = t == d.tab
+        let style = tui.Style { foreground: if chosen { k.accent } else { k.muted }, bold: chosen, underline: chosen, reverse: chosen && d.on_tabs }
+        if tabs.width > 0 { tabs.put(" ", tui.Style {}) }
+        let title = " ${t.title()} "
+        tabs.width += title.str_width()
+        tabs.spans.push(Span { text: title, style, hit: .Some(.Open(t)) })
+    }
+    [top, tabs, one("─".repeat(width), fg(k.border))]
+}
+
+priv fn footer(d: Dash) -> str {
+    if d.help { return "? or esc close help   q quit" }
+    if d.on_tabs { return "←/→ switch tab   q quit   ↑/↓ resume + move   tab resume content   ? help" }
+    match d.tab {
+        .Usage => if d.grid().is_some() { "v view   r refresh   ? help" }
+            else if d.settings.layouts().len() > 1 { "↑/↓ navigate   q quit   a add   x reauth   e rename   d remove   v view   r refresh   ? help" }
+            else { "↑/↓ navigate   q quit   a add   x reauth   e rename   d remove   r refresh   ? help" }
+        .Resets => if d.on_credits { "↑/↓ reset   q quit   enter claim/confirm   ← usage   tab tabs" } else { "↑/↓ account   q quit   enter/→ open   tab focuses tabs   ? help" }
+        .Settings => "↑/↓ setting   q quit   ←/→ change   tab focuses tabs   ? help"
+    }
+}
+
+/// The whole screen as lines, `width` cells wide at most.
+pub fn screen(d: Dash, width: u64, rows: u64, k: Inks) -> Vec<Line> needs { std.sys.Clock } {
+    let out = header(d, width, k)
+    // One blank line above, a blank line and the footer below.
+    let room = rows - 3 - 3
+    let body = if d.help { help_lines(width, k) }
+    else if !d.loaded && d.rows.is_empty() {
+        let b: Vec<Line> = []
+        if d.loading {
+            let l = Line {}
+            let space = std.num.min(8u64, std.num.max(2u64, less_than(rows, 10)))
+            let text = "Fetching usage across your accounts…"
+            let gap = width - text.str_width() - 3
+            l.pad(gap - (gap + 1) / 2)
+            l.put(frame(d), strong(k.accent))
+            l.put("  $text", tui.Style {})
+            for _ in 0..space / 2 { blank(mut b) }
+            b.push(l)
+            for _ in 0..space - space / 2 { blank(mut b) }
+        } else {
+            blank(mut b)
+            framed(mut b, [one("Couldn’t load usage", strong(k.error)), one(ui.tokens.fit(d.error, width - 8, .Right), fg(k.muted)), Line {}, one("Press r to try again.", tui.Style {})], width - 2, k)
+        }
+        b
+    } else {
+        let b: Vec<Line> = []
+        if !d.error.is_empty() {
+            blank(mut b)
+            b.push(one(ui.tokens.fit("Refresh failed · ${ui.tokens.fit(d.error, width - 22, .Right)} · showing last update", width, .Right), strong(k.error)))
+        }
+        let left = room - b.len()
+        let tab = match d.tab { .Usage => usage_tab(d, width, left, k), .Resets => resets_tab(d, width, left, k), .Settings => settings_tab(d, width, left, k) }
+        for l in move tab { b.push(l) }
+        b
+    }
+    let n: u64 = 0
+    for l in move body { if n < room { out.push(l) }; n += 1 }
+    blank(mut out)
+    out.push(one(ui.tokens.fit(footer(d), width, .Right), fg(k.muted)))
+    // While help is open, a click anywhere closes it and does nothing else.
+    if d.help { for l in mut out { l.hit = .Some(.CloseHelp); for s in mut l.spans { s.hit = .None } } }
+    out
+}
+
+priv fn less_than(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+
+pub fn draw_dash(d: Dash, mut v: tui.View<Msg>) needs { std.sys.Clock } {
+    let cols = v.width()
+    let rows = v.height()
+    let k = inks(v.theme.mode, d.settings.color_theme)
+    if cols < MIN_COLS || rows < MIN_ROWS {
+        let w = std.num.max(8u64, less_than(cols.to_u64(), 2))
+        let box: Vec<Line> = []
+        let inner: Vec<Line> = [one("CHECK USAGE", strong(k.text)), Line {}]
+        for text in ["Terminal too small.", "Resize to at least $MIN_COLS×$MIN_ROWS."] { inner.push(one(ui.tokens.fit(text, w - 4, .Right), fg(k.muted))) }
+        framed(mut box, inner, w, k)
+        v.col(tui.Box { width: .Fill, height: .Fill, align: .Center, justify: .Center }) { mut v =>
+            for l in box { v.row(tui.Box { width: .Fixed(w.to_u16()), height: .Fixed(1), clip: true }) { mut v => for s in l.spans { v.text(s.text, .{ foreground: s.style.foreground, attributes: s.style.resolved_attributes() }) } } }
+        }
+        return
+    }
+    let width = std.num.min(MAX_WIDTH, cols.to_u64() - 4)
+    let lines = screen(d, width, rows.to_u64(), k)
+    v.col(tui.Box { width: .Fill, height: .Fill, align: .Center, padding: tui.Insets { top: 1 } }) { mut v =>
+        for l in lines {
+            v.row(tui.Box { width: .Fixed(width.to_u16()), height: .Fixed(1), clip: true }) { mut v =>
+                for s in l.spans {
+                    v.text(s.text, .{
+                        foreground: s.style.foreground, background: s.style.background, width: .Fixed(s.text.str_width().to_u16()), height: .Fixed(1)
+                        attributes: s.style.resolved_attributes()
+                    })
+                    if s.hit is .Some(m) { v.on_click(m.clone()) }
+                }
+            }
+            if l.hit is .Some(m) { v.on_click(m.clone()) }
+        }
+    }
+}
+
+/// Shortens a line to `width` cells, ending it with `…` when something is cut.
+pub fn Line.clipped(move l: Line, width: u64) -> Line {
+    if l.width <= width { return l }
+    let out = Line { hit: l.hit.clone() }
+    for s in l.spans {
+        let left = width - out.width
+        if s.text.str_width() < left { out.put(s.text, s.style); continue }
+        out.put(ui.tokens.fit("${s.text}…", left, .Right), s.style)
+        break
+    }
+    out
+}
+
+/// The tiles or cards now on screen, if any.
+pub fn Dash.grid(d: Dash, k: Inks = inks(.Dark, "default")) -> Option<GridView> {
+    // Blank line, header, blank line and footer, and what the tab adds.
+    let taken = 7 + (if d.error.is_empty() { 0u64 } else { 2u64 }) + (if d.notice.is_empty() { 0u64 } else { 2u64 })
+    grid_view(d, std.num.min(MAX_WIDTH, d.cols - 4), if d.lines > taken { d.lines - taken } else { 0u64 }, k)
+}

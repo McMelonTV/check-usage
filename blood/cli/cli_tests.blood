@@ -1,0 +1,48 @@
+namespace check_usage
+
+test "QR format and version numbers match the standard" {
+    let f = [0x77c4u64, 0x72f3, 0x7daa, 0x789d, 0x662f, 0x6318, 0x6c41, 0x6976]
+    for i in 0..8u64 { assert format_bits(i) == f[i] }
+    let v = [0x07c94u64, 0x085bc, 0x09a99, 0x0a4d3, 0x0bbf6, 0x0c762]
+    for i in 0..6u64 { assert version_bits(7 + i) == v[i] }
+}
+
+test "QR sizes follow the length, and an endless link is refused" {
+    assert encode_qr("hi") is .Some(q) && q.size == 21 && q.at(3, 3) && !q.at(1, 1) && q.at(0, 0)
+    assert encode_qr("a".repeat(240)) is .Some(q) && q.size == 57
+    assert encode_qr("a".repeat(1_000)).is_none()
+}
+
+test "table columns line up whatever the colors" {
+    let t = table([[paint("NAME", HEADER), plain("X")], [plain("é"), plain("y")]])
+    assert t == "${HEADER}NAME$RESET  X\né     y\n" && widest(t) == 7
+}
+
+test "flags follow the rules of Go's flag package" {
+    provide { std.sys.Stdio.Null } {
+        let c = Command { name: "x", flags: [text_flag("name", "x", ""), whole_flag("timeout", 3, ""), switch("json", "")], help_status: 0 }
+        let a = c.parse(["-name", "a b", "--json", "rest", "--name", "y"])?
+        assert a.get("name") == "a b" && a.on("json") && a.rest == ["rest", "--name", "y"] && a.whole("timeout") == 3
+        assert (try c.parse(["--name=--json", "--", "-z"])) is .Ok(b) && b.get("name") == "--json" && b.rest == ["-z"] && !b.has("json")
+        assert !c.parse(["--json=false"])?.on("json")
+        for bad in ["--nope", "--name", "--json=perhaps", "--timeout=soon", "---x", "-=x"] { assert (try c.parse([bad.clone()])) == .Err(.Status(2)) }
+        assert (try c.parse(["-h"])) == .Err(.Status(0))
+    }
+}
+
+test "only a visit that knows the state can finish a sign-in" {
+    let state = "s".repeat(43)
+    assert read_callback("GET /auth/callback?code=abc&state=$state HTTP/1.1", state) == .Code("abc")
+    for line in ["GET /auth/callback?code=abc HTTP/1.1", "GET /auth/callback?code=abc&state=other HTTP/1.1", "GET /auth/callback?code=abc&state= HTTP/1.1"] {
+        assert read_callback(line, state) == .Refused { page: "oauth state mismatch", message: "oauth state mismatch" }
+    }
+    assert read_callback("GET /favicon.ico HTTP/1.1", state) == .Ignore
+    assert read_callback("", state) == .Ignore
+    assert read_callback("GET /auth/callback?error=access_denied&error_description=No HTTP/1.1", state) is .Refused { message, .. } && message == "oauth error: access_denied: No"
+}
+
+test "tables line up by character and lead with no colors" {
+    assert simple_table(["ID", "NAME"], [["1", "日本"], ["22", ""]]) == "ID  NAME\n1   日本\n22  \n"
+    assert hours_left(1_000 + 180_180, 1_000) == "50h 3m"
+    assert hours_left(1_010, 1_000) == "now"
+}
