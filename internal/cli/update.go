@@ -576,7 +576,20 @@ func downloadBytes(ctx context.Context, client *http.Client, rawURL string, gith
 		}
 	}
 
-	resp, err := client.Do(req)
+	secured := *client
+	secured.CheckRedirect = func(next *http.Request, via []*http.Request) error {
+		if next.URL.Scheme != "https" && !(allowInsecureHTTP && next.URL.Scheme == "http") {
+			return fmt.Errorf("refusing redirect to non-HTTPS URL: %s", next.URL.Redacted())
+		}
+		if client.CheckRedirect != nil {
+			return client.CheckRedirect(next, via)
+		}
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		return nil
+	}
+	resp, err := secured.Do(req)
 	if err != nil {
 		return nil, err
 	}

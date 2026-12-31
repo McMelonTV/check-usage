@@ -693,3 +693,42 @@ func TestPerformSelfUpdateWebFallbackSupportsExplicitVersion(t *testing.T) {
 		t.Fatalf("unexpected fallback check result: %#v", res)
 	}
 }
+
+func TestDownloadRefusesRedirectToHTTP(t *testing.T) {
+	reached := false
+	plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		reached = true
+		_, _ = w.Write([]byte("tampered"))
+	}))
+	defer plain.Close()
+	var secure *httptest.Server
+	secure = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/downgrade":
+			http.Redirect(w, r, plain.URL, http.StatusFound)
+		case "/moved":
+			http.Redirect(w, r, secure.URL+"/file", http.StatusFound)
+		case "/loop":
+			http.Redirect(w, r, secure.URL+"/loop", http.StatusFound)
+		default:
+			_, _ = w.Write([]byte("release"))
+		}
+	}))
+	defer secure.Close()
+
+	get := func(path string) ([]byte, error) {
+		return downloadBytes(context.Background(), secure.Client(), secure.URL+path, false, "", false, 1024)
+	}
+	if data, err := get("/downgrade"); err == nil || !strings.Contains(err.Error(), "refusing redirect to non-HTTPS URL") {
+		t.Fatalf("downgrade = %q, %v", data, err)
+	}
+	if reached {
+		t.Fatal("the plain HTTP server was contacted")
+	}
+	if data, err := get("/moved"); err != nil || string(data) != "release" {
+		t.Fatalf("HTTPS redirect = %q, %v", data, err)
+	}
+	if _, err := get("/loop"); err == nil {
+		t.Fatal("redirect loop did not fail")
+	}
+}

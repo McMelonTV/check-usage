@@ -1261,7 +1261,11 @@ func (m Model) usageMouseRowIndex(y int) (int, bool) {
 	wide := width >= tuiWideAt
 	currentY := 5
 	if wide {
+		m = m.fitUsageRows(width, height)
 		currentY = 7
+		if !m.usageListSpaced(width, height) {
+			currentY = 5
+		}
 	}
 	if m.err != nil {
 		currentY += lipgloss.Height(m.renderRefreshWarning(width, m.err))
@@ -1278,23 +1282,30 @@ func (m Model) usageMouseRowIndex(y int) (int, bool) {
 }
 
 func (m Model) mouseResetAccountIndex(y int) (int, bool) {
-	stride := 1
-	if !m.settings.CompactMode {
-		stride = 3
+	width := tuiContentWidth(m.width)
+	_, shown := m.renderResetSidebar(24, m.resetPaneHeight(width, max(1, m.height-2)))
+	return m.resetLineAt(y, shown)
+}
+
+// resetLineAt looks up a screen line in one of the columns of the Resets tab.
+func (m Model) resetLineAt(y int, shown []int) (int, bool) {
+	line := y - 5
+	if m.err != nil {
+		line -= lipgloss.Height(m.renderRefreshWarning(tuiContentWidth(m.width), m.err))
 	}
-	if y < 7 {
+	if line < 0 || line >= len(shown) || shown[line] < 0 {
 		return 0, false
 	}
-	index := (y - 7) / stride
-	return index, index >= 0 && index < len(m.resetAccounts())
+	return shown[line], true
 }
 
 func (m Model) mouseResetCreditIndex(y int) (int, bool) {
-	if m.resetPayload == nil || y < 10 {
+	if m.resetPayload == nil {
 		return 0, false
 	}
-	index := (y - 10) / 3
-	return index, index >= 0 && index < len(m.resetPayload.Credits)
+	width := tuiContentWidth(m.width)
+	_, shown := m.renderResetMain(width, m.resetPaneHeight(width, max(1, m.height-2)))
+	return m.resetLineAt(y, shown)
 }
 
 func tuiContentWidth(width int) int {
@@ -1576,14 +1587,16 @@ func (m Model) View() string {
 		if m.err != nil {
 			sections = append(sections, m.renderRefreshWarning(contentWidth, m.err))
 		}
+		body := ""
 		switch m.tab {
 		case usageTab:
-			sections = append(sections, m.renderUsageTab(contentWidth, innerHeight))
+			body = m.renderUsageTab(contentWidth, innerHeight)
 		case resetsTab:
-			sections = append(sections, m.renderResetsTab(contentWidth, innerHeight))
+			body = m.renderResetsTab(contentWidth, innerHeight)
 		case settingsTab:
-			sections = append(sections, m.renderSettingsTab(contentWidth, innerHeight))
+			body = m.renderSettingsTab(contentWidth, innerHeight)
 		}
+		sections = append(sections, clipLines(body, m.bodyHeight(contentWidth, innerHeight)))
 	}
 	sections = append(sections, m.renderFooter(contentWidth))
 	view := lipgloss.JoinVertical(lipgloss.Left, sections...)
@@ -1591,6 +1604,21 @@ func (m Model) View() string {
 		view = lipgloss.PlaceHorizontal(width, lipgloss.Center, view)
 	}
 	return "\n" + view + "\n"
+}
+
+// bodyHeight is how many lines a tab may use. Any more would push the header
+// off the screen.
+func (m Model) bodyHeight(width, height int) int {
+	room := height - lipgloss.Height(m.renderHeader(width)) - tuiFooterHeight
+	if m.err != nil {
+		room -= lipgloss.Height(m.renderRefreshWarning(width, m.err))
+	}
+	return max(1, room)
+}
+
+func clipLines(text string, count int) string {
+	lines := strings.Split(text, "\n")
+	return strings.Join(lines[:min(len(lines), count)], "\n")
 }
 
 func (m Model) renderSizeHint(width, height int) string {
@@ -1822,13 +1850,21 @@ func (m Model) renderUsageTab(width, height int) string {
 		return m.renderEmpty(width, "No accounts yet", body)
 	}
 	accountList := m.renderAccountList(width, m.usageListHeight(width, height))
+	below := ""
 	if m.editingName {
-		return strings.TrimRight(accountList, "\n") + "\n\n" + m.renderNameEditor(width)
+		below = m.renderNameEditor(width)
+	} else if m.notice != "" {
+		below = noticeStyle(m.notice).Render(ansi.Truncate(m.notice, width, "…"))
 	}
-	if m.notice != "" {
-		return strings.TrimRight(accountList, "\n") + "\n\n" + noticeStyle(m.notice).Render(ansi.Truncate(m.notice, width, "…"))
+	if below == "" {
+		return accountList
 	}
-	return accountList
+	// On a short terminal the list gives way to what the user is doing.
+	room := m.bodyHeight(width, height) - lipgloss.Height(below) - 1
+	if room < 1 {
+		return below
+	}
+	return clipLines(strings.TrimRight(accountList, "\n"), room) + "\n\n" + below
 }
 
 func (m Model) usageListHeight(width, height int) int {
@@ -1845,10 +1881,14 @@ func (m Model) renderNameEditor(width int) string {
 	runes := []rune(m.nameInput)
 	pos := max(0, min(len(runes), m.nameCursor))
 	body := tuiAccentStyle.Render("> ") + string(runes[:pos]) + "█" + string(runes[pos:])
-	if m.notice != "" {
-		body += "\n\n" + noticeStyle(m.notice).Render(ansi.Truncate(m.notice, max(8, width-6), "…"))
+	gap := "\n\n"
+	if m.height > 0 && m.bodyHeight(width, m.height-2) < 9 {
+		gap = "\n"
 	}
-	return tuiBorderStyle.Width(dialogWidth(width)).Render(tuiTitleStyle.Render("Rename account") + "\n\n" + body + "\n\n" + tuiMutedStyle.Render("Enter save · Esc cancel"))
+	if m.notice != "" {
+		body += gap + noticeStyle(m.notice).Render(ansi.Truncate(m.notice, max(8, width-6), "…"))
+	}
+	return tuiBorderStyle.Width(dialogWidth(width)).Render(tuiTitleStyle.Render("Rename account") + gap + body + gap + tuiMutedStyle.Render("Enter save · Esc cancel"))
 }
 
 func (m Model) renderEmpty(width int, title, body string) string {
@@ -1866,6 +1906,7 @@ func (m Model) renderAccountList(width, height int) string {
 }
 
 func (m Model) renderWideList(width, height int) string {
+	m = m.fitUsageRows(width, height)
 	nameWidth := min(22, max(16, width/7))
 	// The credit column fits a count plus its expiry countdown ("12 13d23h").
 	providerWidth, planWidth, creditWidth := 11, 10, 10
@@ -1879,7 +1920,11 @@ func (m Model) renderWideList(width, height int) string {
 	header += cell(headerStyle.Render("RESETS"), creditWidth)
 
 	start, end := m.usageVisibleRange(width, height)
+	hint := start > 0 || end < len(m.rows)
 	lines := []string{"", header, ""}
+	if !m.usageListSpaced(width, height) {
+		lines = []string{header}
+	}
 	for i := start; i < end; i++ {
 		grouped := usage.HasMetricGroups(m.rows[i])
 		parts := usage.MetricRows(m.rows[i])
@@ -1936,7 +1981,9 @@ func (m Model) renderWideList(width, height int) string {
 			}
 		}
 	}
-	if start > 0 || end < len(m.rows) {
+	if hint {
+		// An account with many limits can still be too tall; the hint stays.
+		lines = lines[:min(len(lines), max(1, m.bodyHeight(width, height)-1))]
 		lines = append(lines, tuiMutedStyle.Render(fmt.Sprintf("  showing %d–%d of %d", start+1, end, len(m.rows))))
 	}
 	return strings.Join(lines, "\n")
@@ -2101,21 +2148,36 @@ func (m Model) renderResetsTab(width, height int) string {
 	}
 	sidebarWidth := max(3, min(24, width/3))
 	mainWidth := max(4, width-sidebarWidth-2)
-	sidebar := lipgloss.NewStyle().Width(sidebarWidth).MaxWidth(sidebarWidth).Render(m.renderResetSidebar(sidebarWidth, height))
-	main := lipgloss.NewStyle().Width(mainWidth).MaxWidth(mainWidth).Render(m.renderResetMain(mainWidth, height))
+	room := m.resetPaneHeight(width, height)
+	sidebarLines, _ := m.renderResetSidebar(sidebarWidth, room)
+	mainLines, _ := m.renderResetMain(mainWidth, room)
+	sidebar := lipgloss.NewStyle().Width(sidebarWidth).MaxWidth(sidebarWidth).Render(strings.Join(sidebarLines, "\n"))
+	main := lipgloss.NewStyle().Width(mainWidth).MaxWidth(mainWidth).Render(strings.Join(mainLines, "\n"))
 	paneHeight := max(lipgloss.Height(sidebar), lipgloss.Height(main))
 	divider := lipgloss.NewStyle().Foreground(borderColor).Render(strings.TrimSuffix(strings.Repeat("│\n", paneHeight), "\n"))
 	return "\n" + lipgloss.JoinHorizontal(lipgloss.Top, sidebar, divider, " ", main)
 }
 
-func (m Model) renderResetSidebar(width, height int) string {
+// resetPaneHeight is the room for the two columns, below a blank line.
+func (m Model) resetPaneHeight(width, height int) int {
+	return max(1, m.bodyHeight(width, height)-1)
+}
+
+// renderResetSidebar lists the accounts around the selected one. For each line
+// it also returns which account is there, or -1.
+func (m Model) renderResetSidebar(width, room int) ([]string, []int) {
 	accounts := m.resetAccounts()
 	lines := []string{tuiTitleStyle.Render("Accounts"), ""}
+	if room < 4 {
+		lines = nil
+	}
+	shown := slices.Repeat([]int{-1}, len(lines))
 	stride := 1
 	if !m.settings.CompactMode {
 		stride = 3
 	}
-	maxRows := max(1, (height-4)/stride)
+	// The last account does not need the blank line below it.
+	maxRows := max(1, (room-len(lines)+stride/3)/stride)
 	start, end := visibleRange(len(accounts), m.cursor, maxRows)
 	for i := start; i < end; i++ {
 		account := accounts[i]
@@ -2125,19 +2187,29 @@ func (m Model) renderResetSidebar(width, height int) string {
 		}
 		if m.settings.CompactMode {
 			line := marker + nameStyle.Render(account.Name) + tuiMutedStyle.Render(" · "+usage.ProviderName(account.Provider))
-			lines = append(lines, ansi.Truncate(line, width, "…"))
+			lines, shown = append(lines, ansi.Truncate(line, width, "…")), append(shown, i)
 			continue
 		}
-		lines = append(lines, ansi.Truncate(marker+nameStyle.Render(account.Name), width, "…"))
-		lines = append(lines, tuiMutedStyle.Render(ansi.Truncate("  "+usage.ProviderName(account.Provider), width, "…")))
-		if !m.settings.CompactMode {
-			lines = append(lines, "")
-		}
+		lines = append(lines, ansi.Truncate(marker+nameStyle.Render(account.Name), width, "…"),
+			tuiMutedStyle.Render(ansi.Truncate("  "+usage.ProviderName(account.Provider), width, "…")), "")
+		shown = append(shown, i, i, i)
 	}
-	return strings.Join(lines, "\n")
+	count := min(len(lines), room)
+	return lines[:count], shown[:count]
 }
 
-func (m Model) renderResetMain(width, height int) string {
+// renderResetMain shows the resets of one account. For each line it also
+// returns which reset is there, or -1.
+func (m Model) renderResetMain(width, room int) ([]string, []int) {
+	lines, shown := m.resetMainLines(width, room)
+	for len(shown) < len(lines) {
+		shown = append(shown, -1)
+	}
+	count := min(len(lines), room)
+	return lines[:count], shown[:count]
+}
+
+func (m Model) resetMainLines(width, room int) ([]string, []int) {
 	account, ok := m.resetAccount()
 	if !ok {
 		account, _ = m.selectedAccount()
@@ -2145,21 +2217,21 @@ func (m Model) renderResetMain(width, height int) string {
 	lines := []string{tuiTitleStyle.Render(ansi.Truncate(account.Name, width, "…")), tuiMutedStyle.Render(ansi.Truncate(usage.ProviderName(account.Provider), width, "…")), ""}
 	if m.resetLoading && m.resetPayload == nil {
 		lines = append(lines, ansi.Truncate(tuiAccentStyle.Render(spinnerFrame(m.spinnerStep))+"  Loading banked resets…", width, "…"))
-		return strings.Join(lines, "\n")
+		return lines, nil
 	}
 	if m.resetLoading {
 		lines = append(lines, ansi.Truncate(tuiAccentStyle.Render(spinnerFrame(m.spinnerStep))+"  Refreshing cached resets…", width, "…"), "")
 	}
 	if m.resetErr != nil && m.resetPayload == nil {
 		lines = append(lines, ansi.Truncate(tuiErrorStyle.Render("Couldn’t load banked resets"), width, "…"), tuiMutedStyle.Render(ansi.Truncate(m.resetErr.Error(), width, "…")))
-		return strings.Join(lines, "\n")
+		return lines, nil
 	}
 	if m.resetErr != nil {
 		lines = append(lines, ansi.Truncate(tuiErrorStyle.Render("Refresh failed · showing cache"), width, "…"), "")
 	}
 	if m.resetPayload == nil {
 		lines = append(lines, tuiMutedStyle.Render(ansi.Truncate("No cached resets.", width, "…")), tuiMutedStyle.Render(ansi.Truncate("Press Enter or → to load.", width, "…")))
-		return strings.Join(lines, "\n")
+		return lines, nil
 	}
 	availableColor := semanticPaletteFor(m.settings.ColorTheme).good
 	if m.resetPayload.AvailableCount == 0 {
@@ -2172,7 +2244,16 @@ func (m Model) renderResetMain(width, height int) string {
 	}
 	lines = append(lines, ansi.Truncate(available+earned, width, "…"), "")
 	credits := m.resetPayload.Credits
-	maxRows := max(1, (height-8)/3)
+	if m.notice != "" {
+		room-- // The question whether to claim a reset has to stay visible.
+	}
+	// On a short terminal the chosen reset matters more than what is above it.
+	if room-len(lines) < 2 {
+		lines = slices.DeleteFunc(lines, func(line string) bool { return line == "" })
+		lines = lines[min(len(lines), max(0, len(lines)+2-room)):]
+	}
+	shown := slices.Repeat([]int{-1}, len(lines))
+	maxRows := max(1, (room-len(lines)+1)/3)
 	start, end := visibleRange(len(credits), m.creditCursor, maxRows)
 	for i := start; i < end; i++ {
 		credit := credits[i]
@@ -2185,14 +2266,17 @@ func (m Model) renderResetMain(width, height int) string {
 		lines = append(lines, ansi.Truncate(marker+titleStyle.Render(title)+"  "+status, width, "…"))
 		timing := "  gained " + usage.ResetCreditTimeText(credit.GrantedAt, time.Now(), false) + " · expires " + usage.ResetCreditTimeText(credit.ExpiresAt, time.Now(), true)
 		lines = append(lines, tuiMutedStyle.Render(ansi.Truncate(timing, width-2, "…")), "")
+		shown = append(shown, i, i, i)
 	}
 	if len(credits) == 0 {
 		lines = append(lines, ansi.Truncate(tuiMutedStyle.Render("No banked resets found."), width, "…"))
 	}
 	if m.notice != "" {
+		lines = lines[:min(len(lines), max(0, room))]
+		shown = shown[:min(len(shown), len(lines))]
 		lines = append(lines, noticeStyle(m.notice).Render(ansi.Truncate(m.notice, width, "…")))
 	}
-	return strings.Join(lines, "\n")
+	return lines, shown
 }
 
 func (m Model) resetAccount() (storage.Account, bool) {
@@ -2761,21 +2845,44 @@ func (m Model) usageRowHeight(row usage.Row, wide bool) int {
 	return height
 }
 
+// usageListSpaced reports whether there is room for blank lines around the
+// column headings, next to at least one account and the scroll hint.
+func (m Model) usageListSpaced(width, height int) bool {
+	return m.bodyHeight(width, height) >= 5
+}
+
+// usageRowBudget is how many lines are left for accounts, without the hint
+// that is shown when some of them do not fit.
+func (m Model) usageRowBudget(width, height int) int {
+	budget := m.bodyHeight(width, height) - 1
+	if width >= tuiWideAt && m.usageListSpaced(width, height) {
+		budget -= 2 // The blank lines around the column headings.
+	}
+	return max(1, budget)
+}
+
+// fitUsageRows switches to compact rows, with the reset times next to the bars,
+// when the terminal is too short for the tallest account.
+func (m Model) fitUsageRows(width, height int) Model {
+	budget := m.usageRowBudget(width, height)
+	if len(m.rows) > 1 {
+		budget = max(1, budget-1)
+	}
+	for _, row := range m.rows {
+		if m.usageRowHeight(row, true) > budget {
+			m.settings.CompactMode = true
+			break
+		}
+	}
+	return m
+}
+
 func (m Model) usageVisibleRange(width, height int) (int, int) {
 	if len(m.rows) == 0 {
 		return 0, 0
 	}
 	wide := width >= tuiWideAt
-	// Height excludes the outer shell margins. Reserve only the lines actually
-	// rendered around the accounts, including a range hint when scrolling.
-	overhead := lipgloss.Height(m.renderHeader(width)) + lipgloss.Height(m.renderFooter(width)) + 1
-	if wide {
-		overhead += 2 // Column headings and their following blank line.
-	}
-	if m.err != nil {
-		overhead += lipgloss.Height(m.renderRefreshWarning(width, m.err))
-	}
-	budget := max(1, height-overhead)
+	budget := m.usageRowBudget(width, height)
 	if wide {
 		totalHeight := 0
 		for _, row := range m.rows {
